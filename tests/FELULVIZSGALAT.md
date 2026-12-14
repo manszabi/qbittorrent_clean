@@ -341,3 +341,50 @@ Amire figyeltünk:
 Tesztek: a három mező alapértéke, a határok mindkét széle, a hibás érték
 elutasítása (a kapcsolat-próba ilyenkor el sem indul), a mentés/betöltés, és
 maga a biztonsági fék – a határ felett meg sem kérdez, a határon még dolgozik.
+
+---
+
+## 6. Negyedik kör: hibakeresés, inkonzisztenciák, modernizálás
+
+A kérdés ugyanaz maradt: *mit csinál a program, ha a valóság nem olyan, mint
+a tesztkönyvtár?* A teljes kódot átnéztük, és minden gyanús helyre célzott
+próbát írtunk. Az új tesztek a javítás **előtti** kódon elbuknak.
+
+### 6.1 A legfontosabb: a mélyebben fekvő védett mappa szülője
+
+| Hiányosság | Következmény |
+|---|---|
+| A védelem (másik vizsgált könyvtár, kuka, a program saját mappája) csak akkor működött, ha a védett mappa **közvetlenül** a vizsgált könyvtárban volt | A `downloads` mellett vizsgált `downloads/x/rss` esetén az `x` egyetlen torrenthez sem tartozik, ezért **mindkét üzemmód egészében törölni akarta** – vele együtt a védett `rss`-t, a `x/kuka`-t, illetve egy `downloads/eszkozok/qbittorrent_clean` alatt futó programot |
+
+Javítás: a terv a védett elemek összes szülőjét is ismeri (`vedett_osok`).
+`felso` módban ezeket egészében megtartja (ott nem néz bele a mappákba), `fa`
+módban belenéz, és csak a valóban felesleges elemeket jelöli meg bennük.
+
+### 6.2 További javítások
+
+| # | Hiányosság | Következmény | Javítás |
+|---|---|---|---|
+| 1 | Windowson a **csatolási pont (junction)** nem számít szimbolikus linknek | A méretszámolás belelépett: hamis méret, és egy önmagára mutató junctionnél végtelen bejárás | `link_szeru()`: a junction linkként kezelendő – nem lépünk bele, törléskor csak a csatolás szűnik meg, a cél tartalma nem |
+| 2 | Kilépés **törlés közben**: a démon-szál a programmal együtt halt meg | A folyamatban lévő elem **félbe** maradt (félig törölt könyvtár, félig átmásolt kuka-elem), és a törlési napló utolsó sorai elvesztek | Az ablak megvárja, hogy az éppen folyó elem elkészüljön (nem fagy le, időzítővel néz vissza); egy újabb bezárás azonnal kilép |
+| 3 | A beállítás-fájl `null` értékei `"None"` szövegként töltődtek be | Kézzel átírt fájlból `None` jelszó, `None` kivétel-minta vagy `None` nevű kuka-mappa lett | `_szoveg()`: hiányzó / `null` érték → alapérték |
+| 4 | A felület csak a **felvételkor** tiltotta a gyökérkönyvtárat | Kézzel átírt beállítás-fájlból a `/` vagy a `C:\` is vizsgálható lett volna (a parancssor ezt mindig elutasította) | a vizsgálat előtti ellenőrzés is nézi |
+
+### 6.3 Modernizálás
+
+- **Python 3.11 a minimum.** A 3.10 támogatása 2026 októberében véget ért, és
+  a program saját szabálya szerint biztonsági javítást már nem kapó Pythonon
+  nem indul. Átállt: `MIN_PYTHON`, az indító, a `pyproject.toml` (`ruff`
+  célverzió, `mypy`), a CI-mátrix (3.11–3.14) és a README.
+- `Mod` → `enum.StrEnum` (a kézi `__str__` felülírás fölösleges lett), a
+  `--mod` választéka magából az enumból jön, így nem csúszhat el tőle.
+- `typing.Self` a gyártó metódusnál és a környezetkezelőnél.
+- Verzió: 2.3.
+
+### 6.4 Amit megnéztünk, és **nem** kellett javítani
+
+Az újrabelépés szálbiztonsága, a `Retry-After` kezelése, a `.!qB` levágás, a
+`strip_prefix` hosszkezelése (`ß` → `ss`), a napló rotálása és tömörítése, a
+kuka névütközés-kezelése, a parancsfájlok, a `.venv`-váltás.
+
+Ellenőrzés: `ruff check .` és `mypy` (strict) tiszta; a teljes készlet
+Python 3.11, 3.12 és 3.13 alatt is sikeres.

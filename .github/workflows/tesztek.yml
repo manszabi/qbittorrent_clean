@@ -13,7 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         # A program a legregebbi meg tamogatott Pythontol a legujabbig fusson.
-        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        # (A 3.10 tamogatasa 2026 oktobereben veget ert.)
+        python: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v5
 

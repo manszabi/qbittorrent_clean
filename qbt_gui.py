@@ -117,6 +117,16 @@ def _szoveglista(adat: Any) -> list[str]:
     return [x for x in adat if isinstance(x, str)]
 
 
+def _szoveg(adat: dict[str, Any], kulcs: str, alap: str = "") -> str:
+    """Egy szöveges beállítás a fájlból. A hiányzó vagy `null` érték az
+    alapértéket adja: a `str(None)` különben „None” jelszót, kivételt vagy
+    kuka-mappát csinálna egy kézzel átírt fájlból."""
+    ertek = adat.get(kulcs)
+    if ertek is None or isinstance(ertek, (dict, list)):
+        return alap
+    return str(ertek)
+
+
 _inditott: list[subprocess.Popen[bytes]] = []
 
 
@@ -198,6 +208,11 @@ class TakaritoApp:
         self.megallj = threading.Event()
         self._figyelo: str | None = None
         self._betolto: str | None = None
+        self._zaro: str | None = None
+        # A törlést végző háttérszál. Kilépéskor ezt megvárjuk (lásd
+        # kilepes), a lekérdezést végzőt nem: az nem nyúl a lemezhez.
+        self._torlo: threading.Thread | None = None
+        self._bezarul = False
         self._utolso_jelzes = 0.0
         self.szorzo = dpi_szorzo(root)
 
@@ -616,51 +631,74 @@ class TakaritoApp:
             return
         if not isinstance(adat, dict):
             return
-        self.v_url.set(adat.get("url") or self.v_url.get())
-        self.v_user.set(str(adat.get("user", "")))
+        self.v_url.set(_szoveg(adat, "url") or self.v_url.get())
+        self.v_user.set(_szoveg(adat, "user"))
         self.v_pw_mentes.set(bool(adat.get("jelszo_mentese")))
-        self.v_pw.set(str(adat.get("jelszo", "")))
+        self.v_pw.set(_szoveg(adat, "jelszo"))
         self.lista_kony.delete(0, "end")
         for ut in _szoveglista(adat.get("konyvtarak")):
             self.lista_kony.insert("end", ut)
         self.v_mod.set("fa" if adat.get("mod") == "fa" else "felso")
         self.v_pontos.set(bool(adat.get("pontos")))
-        self.v_kivetel.set(str(adat.get("kivetelek", "")))
-        self.v_min_kor.set(str(adat.get("min_kor", "0")))
+        self.v_kivetel.set(_szoveg(adat, "kivetelek"))
+        self.v_min_kor.set(_szoveg(adat, "min_kor", "0"))
         self.v_kuka_be.set(bool(adat.get("kuka_be")))
-        self.v_kuka.set(str(adat.get("kuka", "")))
+        self.v_kuka.set(_szoveg(adat, "kuka"))
         self.v_naplo_be.set(bool(adat.get("naplo_be", True)))
         self.lista_ut.delete(0, "end")
         for sor in _szoveglista(adat.get("utvonalak")):
             self.lista_ut.insert("end", sor)
-        self.v_idokorlat.set(str(adat.get("idokorlat")
-                                 or self.v_idokorlat.get()))
+        self.v_idokorlat.set(_szoveg(adat, "idokorlat")
+                             or self.v_idokorlat.get())
         self.v_nem_biztonsagos.set(bool(adat.get("nem_biztonsagos_tls")))
-        self.v_probak.set(str(adat.get("probak") or self.v_probak.get()))
-        self.v_szalak.set(str(adat.get("szalak") or self.v_szalak.get()))
+        self.v_probak.set(_szoveg(adat, "probak") or self.v_probak.get())
+        self.v_szalak.set(_szoveg(adat, "szalak") or self.v_szalak.get())
         # A hatarnal a 0 ervenyes ertek ("nincs hatar"), ezert itt nem az
         # "or" dont, hanem az, hogy szerepel-e egyaltalan a fajlban.
-        self.v_max_torles.set(str(adat.get("max_torles", self.v_max_torles.get())))
+        self.v_max_torles.set(_szoveg(adat, "max_torles",
+                                      self.v_max_torles.get()))
         self._mod_valtas()
         self._kuka_valtas()
         self._tls_valtas()
 
     def kilepes(self) -> None:
-        # Munka kozben a kilepes felbehagyna a torlest (a hattérszal a
-        # folyamatban levo elemmel egyutt all le), ezert rakerdezunk.
+        if self._bezarul:
+            # Már várunk a törlő szálra, és a felhasználó újra bezárná: egy
+            # beragadt hálózati megosztás miatt se lehessen az ablak foglya.
+            self._torlo = None
+            self._bezaras()
+            return
+        # Munka kozben a kilepes felbehagyja a munkat, ezert rakerdezunk.
         if self.dolgozik and not messagebox.askyesno(
-                CIM, "Most is dolgozom. Ha kilépsz, a művelet félbemarad.\n\n"
+                CIM, "Most is dolgozom. Ha kilépsz, a művelet félbemarad "
+                     "(a törlés az éppen folyó elem után áll le).\n\n"
                      "Biztosan bezárod?", icon="warning", default="no"):
             return
+        self._bezarul = True
         self.megallj.set()  # a háttérszál a következő elemnél leáll
         self.beallitasok_mentese(csendben=True)
+        self._bezaras()
+
+    def _bezaras(self) -> None:
+        """Az ablak bezárása, amint a törlő szál megállt.
+
+        A háttérszál démon: ha a program előbb kilépne, a szál egy elem
+        KÖZEPÉN szakadna meg (félig törölt könyvtár, félig átmásolt kuka-
+        elem), és a törlési napló utolsó sorai is elvesznének. A megállás
+        kérése után ezért megvárjuk, hogy a folyamatban lévő elem elkészüljön
+        – ez az ablakot nem fagyasztja le, csak időzítővel visszanézünk."""
+        if self._torlo is not None and self._torlo.is_alive():
+            self.allapot("Bezárás – megvárom, hogy az éppen folyó elem "
+                         "elkészüljön… (újabb bezárással azonnal kilépek)")
+            self._zaro = self.root.after(FIGYELES_MP, self._bezaras)
+            return
         # Az időzítőket le kell mondani: a destroy() után elsülve már nem
         # létező ablakhoz nyúlnának (TclError).
-        for azonosito in (self._figyelo, self._betolto):
+        for azonosito in (self._figyelo, self._betolto, self._zaro):
             if azonosito is not None:
                 with contextlib.suppress(tk.TclError):
                     self.root.after_cancel(azonosito)
-        self._figyelo = self._betolto = None
+        self._figyelo = self._betolto = self._zaro = None
         qbt_naplo.jegyzet("a felulet bezarult")
         self.root.destroy()
 
@@ -696,6 +734,11 @@ class TakaritoApp:
         latott: set[str] = set()
         for szoveg in self.lista_kony.get(0, "end"):
             ut = engine.normalize_target(szoveg)
+            # A felvételkor ezt már ellenőriztük, de egy kézzel átírt
+            # beállítás-fájlból a gyökérkönyvtár is bekerülhet.
+            if engine.is_root_like(ut):
+                self._hiba("A gyökérkönyvtárat biztonsági okból nem "
+                           f"takarítjuk:\n{ut}")
             if not ut.is_dir():
                 self._hiba(f"Nem érhető el a könyvtár:\n{ut}")
             kulcs = engine.path_key(ut)
@@ -846,7 +889,7 @@ class TakaritoApp:
             self._utolso_jelzes = most
             self.uzenetek.put(("allapot", szoveg))
 
-    def _hatterben(self, munka: Callable[[], tuple[Any, ...]]) -> None:
+    def _hatterben(self, munka: Callable[[], tuple[Any, ...]]) -> threading.Thread:
         """Elindít egy háttérszálat. Bármi is történik odabent, az eredmény (vagy
         a hiba) beérkezik a sorba – enélkül egy váratlan kivétel örökre
         „dolgozik” állapotban hagyná az ablakot."""
@@ -863,7 +906,9 @@ class TakaritoApp:
                 valasz = ("hiba", f"Váratlan hiba: {exc!r}")
             self.uzenetek.put(valasz)
 
-        threading.Thread(target=torzs, daemon=True).start()
+        szal = threading.Thread(target=torzs, daemon=True)
+        szal.start()
+        return szal
 
     def kapcsolat_proba(self) -> None:
         if self.dolgozik:
@@ -1047,7 +1092,7 @@ class TakaritoApp:
                           engine.human(meret),
                           f", kukaba: {feladat.kuka}" if feladat.kuka else "")
         self._munka_indul("Törlés…")
-        self._hatterben(lambda: self._torles_szal(
+        self._torlo = self._hatterben(lambda: self._torles_szal(
             indexek, valasztott, konyvtarak, feladat.kuka, feladat.naplo))
 
     def _torles_szal(
@@ -1106,6 +1151,10 @@ class TakaritoApp:
         """Egy háttérszáltól érkezett üzenet feldolgozása. A válasz első eleme
         mondja meg, miről van szó; a többi az adott üzenet tartalma."""
         fajta, *tartalom = uzenet
+        if self._bezarul:
+            # Bezárás közben már senkit nem érdekel az eredmény, és egy
+            # felugró ablak csak feltartaná a kilépést.
+            return
         # A kezelok mas-mas parametereket varnak (az uzenet fajtaja mondja
         # meg, mit): a kozos tipusuk igy csak "valamit csinal, nem ad vissza
         # semmit". A tartalom a kuldes helyen es itt is egyutt valtozik.

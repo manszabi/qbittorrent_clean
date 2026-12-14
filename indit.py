@@ -24,7 +24,7 @@ import os
 import subprocess
 import sys
 
-MIN_VERZIO = (3, 10)
+MIN_VERZIO = (3, 11)
 
 # A program ezeket hasznalja a Python szabvany konyvtarabol.
 ALAP_MODULOK = ["json", "ssl", "shutil", "urllib.request", "http.cookiejar",

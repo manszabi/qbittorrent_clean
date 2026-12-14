@@ -9,10 +9,12 @@ from pathlib import Path
 # A vizsgalt program a repo gyokereben van.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import json
 import os
 import shutil
 import stat
 import tempfile
+import threading
 import time
 import tkinter as tk
 
@@ -525,6 +527,27 @@ check("elrontott beallitas-fajl: a konyvtarlista ures marad",
 check("es az uzemmod ervenyes ertek marad", app.v_mod.get(), "felso")
 check("elrontott fajl: az idokorlat is ertelmes marad",
       float(app.v_idokorlat.get()) > 0, True)
+# A "null" ertek ne valjon "None" szovegge (jelszo, kivetel, kuka-mappa).
+beallitas.write_text('{"user": null, "jelszo": null, "kivetelek": null, '
+                     '"kuka": null, "min_kor": null, "idokorlat": null}',
+                     encoding="utf-8")
+app.beallitasok_betoltese()
+check("null ertekbol nem lesz 'None' szoveg",
+      [app.v_user.get(), app.v_pw.get(), app.v_kivetel.get(), app.v_kuka.get()],
+      ["", "", "", ""])
+check("a null min_kor helyett az alapertek all", app.v_min_kor.get(), "0")
+check("es a null idokorlat helyett is ertelmes ertek",
+      float(app.v_idokorlat.get()) > 0, True)
+# A gyoker-konyvtar egy kezzel atirt fajlbol is bekerulhet a listaba: a
+# vizsgalat ne induljon el vele (a parancssor ugyanigy elutasitja).
+beallitas.write_text(json.dumps({"konyvtarak": [os.path.abspath(os.sep)]}),
+                     encoding="utf-8")
+app.beallitasok_betoltese()
+parbeszed.hibak.clear()
+check("gyoker-konyvtarral a vizsgalat nem indul", app._ellenorzott_mezok(),
+      None)
+check_true("es szol is rola",
+           parbeszed.hibak and "gyökér" in parbeszed.hibak[-1], parbeszed.hibak)
 beallitas.write_text("ez nem is JSON", encoding="utf-8")
 app.beallitasok_betoltese()
 check("olvashatatlan beallitas-fajlt is elvisel", app.v_mod.get(), "felso")
@@ -655,7 +678,31 @@ check_true("munka kozben rakerdez a kilepesre",
 check_true("es a 'nem' valasz nem zarja be", bool(root.winfo_exists()))
 app.dolgozik = False
 
-root.destroy()
+# Kilepeskor a torlo szalat megvarjuk: a demon-szal kulonben egy elem
+# KOZEPEN szakadna meg (felig torolt konyvtar, lezaratlan naplo).
+engedd = threading.Event()
+torlo_szal = threading.Thread(target=engedd.wait, daemon=True)
+torlo_szal.start()
+app._torlo = torlo_szal
+app.kilepes()
+root.update()
+check_true("amig a torles fut, az ablak nyitva marad",
+           bool(root.winfo_exists()))
+check_true("es kozben a megallast is kerte", app.megallj.is_set())
+check_true("az allapotsor elmondja, mire var", "Bezárás" in app.v_allapot.get(),
+           app.v_allapot.get())
+engedd.set()
+torlo_szal.join(5)
+bezarult = False
+for _ in range(100):
+    root.update()  # a destroy() utan is hivhato, csak mar nincs mit tenni
+    try:
+        root.winfo_exists()
+    except tk.TclError:   # "application has been destroyed"
+        bezarult = True
+        break
+    time.sleep(0.02)
+check_true("a torles vegeztevel bezarul", bezarult)
 server.shutdown()
 shutil.rmtree(str(tmp), ignore_errors=True)
 

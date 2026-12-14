@@ -278,6 +278,67 @@ if qbt_gui is not None:
     check("Windowson az os.startfile nyitja meg a naplo mappajat",
           [str(x) for x in inditott], [str(tmp)])
 
+# ------------------------------------------------ csatolasi pont (junction)
+#
+# Windowson a junction nem szamit szimbolikus linknek (is_symlink() hamis),
+# de ugyanugy mashova mutat. Ha a meretszamolas belemenne, egy sajat szulojere
+# mutato junction vegtelen bejarast okozna; torleskor pedig csak a csatolast
+# szabad megszuntetni, a cel tartalmat nem.
+
+
+class Junction:
+    """Egy os.DirEntry Windows-os viselkedese: konyvtar, ami nem symlink, a
+    stat-adataiban viszont ott a csatolasi pont jele (vagy nincs ott)."""
+
+    def __init__(self, nev, junction):
+        self.name = nev
+        self._jel = q.JUNCTION_JEL if junction else 0
+
+    def is_symlink(self):
+        return False  # Windowson a junction nem symlink
+
+    def is_dir(self, follow_symlinks=True):
+        return True
+
+    def stat(self, follow_symlinks=True):
+        return type("Adat", (), {"st_reparse_tag": self._jel, "st_size": 0,
+                                 "st_mtime": 0})()
+
+
+with windowsnak_latszunk():
+    check("a junction linknek szamit", q.link_szeru(Junction("j", True)), True)
+    check("a sima konyvtar nem", q.link_szeru(Junction("k", False)), False)
+check("mas rendszeren a stat-adatot nem is nezi",
+      q.link_szeru(Junction("j", True)), False)
+
+# A meretszamolas nem lep be a junctionbe: a scandir egy junctiont ad vissza,
+# ami onmagara mutat. Ha belelepne, sosem erne veget.
+jun_gyoker = tmp / "junction-proba"
+jun_gyoker.mkdir()
+regi_scandir = q.os.scandir
+lepesek = []
+
+
+class HamisScandir:
+    def __init__(self, ut):
+        lepesek.append(ut)
+
+    def __enter__(self):
+        return iter([Junction("onmaga", True)])
+
+    def __exit__(self, *a):
+        return False
+
+
+q.os.scandir = HamisScandir
+try:
+    with windowsnak_latszunk():
+        meret = q.entry_size(str(jun_gyoker), True)
+finally:
+    q.os.scandir = regi_scandir
+check("a junctionbe nem lep be (nincs vegtelen bejaras)", len(lepesek), 1)
+check("es a merete sem szamit bele", meret, 0)
+
 import shutil
 
 shutil.rmtree(str(tmp), ignore_errors=True)
