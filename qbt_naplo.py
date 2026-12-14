@@ -34,7 +34,7 @@ from datetime import datetime, timedelta
 from io import TextIOWrapper
 from logging.handlers import BaseRotatingHandler, RotatingFileHandler
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Self
 
 if TYPE_CHECKING:  # csak a tipusokhoz kell, korkoros importot nem okoz
     from qbt_cleanup import Candidate
@@ -228,7 +228,7 @@ class TorlesNaplo:
         with contextlib.suppress(Exception):  # pragma: no cover
             self.handler.close()
 
-    def __enter__(self) -> TorlesNaplo:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_kivetel: object) -> None:

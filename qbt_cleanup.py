@@ -7,7 +7,7 @@ majd a megadott konyvtar(ak)ban - peldaul egy Samba megosztason - megkeresi
 azokat a fajlokat es konyvtarakat, amikhez nem tartozik torrent. Ezeket
 alapbol csak KIIRJA; torolni kulon kapcsoloval (--torol) fog.
 
-Kulso csomag nem kell hozza, csak Python 3.10 vagy ujabb.
+Kulso csomag nem kell hozza, csak Python 3.11 vagy ujabb.
 
 Gyors pelda (eloszor mindig szarazon!):
 
@@ -74,19 +74,20 @@ import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Self
 
 import qbt_naplo
 
-__version__ = "2.2"
+__version__ = "2.3"
 
 API: Final = "/api/v2"
 
 # Ennel regebbi Pythonon a program nem indul el (a regebbi kiadasok mar nem
-# kapnak biztonsagi javitast sem).
-MIN_PYTHON: Final = (3, 10)
+# kapnak biztonsagi javitast sem: a 3.10 tamogatasa 2026 oktobereben ert
+# veget).
+MIN_PYTHON: Final = (3, 11)
 
 # Ezeket soha nem bantjuk (a NAS vagy az operacios rendszer keszitette oket).
 # Sajat minta a --kivetel kapcsoloval adhato hozza, ez a lista pedig a
@@ -114,6 +115,11 @@ INCOMPLETE_SUFFIX: Final = ".!qB"
 # alakot a rendszer nyersen veszi (nincs / -> \ atirasa, nincs "." es ".."),
 # ezert felesleges kockazat lenne mindenhol hasznalni.
 WINDOWS_UT_HATAR: Final = 240
+
+# A Windows csatolasi pontjanak (junction) jelzese a fajl adataiban
+# (IO_REPARSE_TAG_MOUNT_POINT). A stat modul csak Windowson ismeri, ezert itt
+# rogzitjuk: igy a hozza tartozo logika mashol is tesztelheto.
+JUNCTION_JEL: Final = 0xA0000003
 
 # Egy utvonal ennyi darabbol all legalabb, ha nem gyoker konyvtar ("/" + nev).
 GYOKER_RESZEK: Final = 2
@@ -174,15 +180,13 @@ class Megszakitva(Exception):
     ezert kulon kivetel, nem QbtError."""
 
 
-class Mod(str, Enum):
+class Mod(StrEnum):
     """A ket uzemmod. Szoveg-alapu, igy a parancssori ertek (felso / fa) es a
-    beallitas-fajlban tarolt szoveg valtozatlanul hasznalhato."""
+    beallitas-fajlban tarolt szoveg valtozatlanul hasznalhato - a kiirasban
+    is a nyers ertek jelenik meg."""
 
     FELSO = "felso"
     FA = "fa"
-
-    def __str__(self) -> str:  # a kiirasban a nyers ertek jelenjen meg
-        return self.value
 
 
 @dataclass(frozen=True, slots=True)
@@ -833,6 +837,25 @@ class Candidate:
             self.path = Path(self.path)
 
 
+def link_szeru(entry: os.DirEntry[str]) -> bool:
+    """Szimbolikus link, vagy Windowson csatolasi pont (junction).
+
+    A junction Windowson nem szamit szimbolikus linknek (is_symlink() hamis),
+    viszont ugyanugy mashova mutat: ha belemennenk, a merete hamis lenne, egy
+    sajat szulojere mutato junction pedig vegtelen bejarast okozna. Torleskor
+    is linkkent kell kezelni: csak magat a csatolast szuntetjuk meg, a cel
+    tartalmahoz nem nyulunk."""
+    if entry.is_symlink():
+        return True
+    if sys.platform != "win32":
+        return False
+    try:
+        adat = entry.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    return getattr(adat, "st_reparse_tag", 0) == JUNCTION_JEL
+
+
 def entry_size(path: str | os.PathLike[str], is_dir: bool) -> int:
     """Egy fajl vagy egy egesz konyvtar merete bajtban.
 
@@ -856,8 +879,8 @@ def entry_size(path: str | os.PathLike[str], is_dir: bool) -> int:
             with os.scandir(hosszu_ut(aktualis)) as bejegyzesek:
                 for entry in bejegyzesek:
                     try:
-                        if entry.is_symlink():
-                            continue  # szimbolikus linkbe nem megyunk bele
+                        if link_szeru(entry):
+                            continue  # linkbe / junctionbe nem megyunk bele
                         if entry.is_dir(follow_symlinks=False):
                             varolista.append(
                                 os.path.join(aktualis, entry.name))
@@ -1015,24 +1038,42 @@ class _Terv:
     kivetelek: Kivetelek
     vedett: frozenset[str]
     figyelo: Figyelo
+    # A vedett elemek folotti konyvtarak. Ezeket sem szabad egeszben torolni:
+    # ha a kuka (vagy egy masik vizsgalt konyvtar, vagy a program mappaja)
+    # nem kozvetlenul a vizsgalt konyvtarban van, hanem melyebben
+    # (downloads/x/rss), akkor az "x" egyetlen torrenthez sem tartozik - es
+    # vele egyutt a vedett mappa is eltunne.
+    vedett_osok: frozenset[str] = frozenset()
 
     @classmethod
     def keszit(cls, beallitas: Beallitas, vedett: Iterable[Any],
-               figyelo: Figyelo) -> _Terv:
+               figyelo: Figyelo) -> Self:
         kis_nagy = beallitas.ignore_case
+        # A program sajat mappaja mindig vedett - lasd PROGRAM_KONYVTAR.
+        kulcsok = frozenset(path_key(x, kis_nagy)
+                            for x in (*vedett, PROGRAM_KONYVTAR))
         return cls(
             beallitas=beallitas,
             kivetelek=Kivetelek(beallitas.excludes, kis_nagy),
-            # A program sajat mappaja mindig vedett - lasd PROGRAM_KONYVTAR.
-            vedett=frozenset(path_key(x, kis_nagy)
-                             for x in (*vedett, PROGRAM_KONYVTAR)),
+            vedett=kulcsok,
             figyelo=figyelo,
+            vedett_osok=frozenset(itertools.chain.from_iterable(
+                _osok(k) for k in kulcsok)),
         )
 
     def bekenhagy(self, key: str, nev_kulcs: str) -> bool:
         """Igaz, ha ehhez az elemhez semmikepp nem nyulunk: masik vizsgalt
         konyvtar (vagy a kuka), illetve kivetel-minta."""
         return key in self.vedett or self.kivetelek.talal(nev_kulcs)
+
+
+def _osok(kulcs: str) -> list[str]:
+    """Egy path_key() alaku kulcs osszes szulo-konyvtaranak kulcsa."""
+    osok = []
+    while (vago := kulcs.rfind("/")) > 0:
+        kulcs = kulcs[:vago]
+        osok.append(kulcs)
+    return osok
 
 
 def plan_toplevel(target: str | os.PathLike[str], names: set[str],
@@ -1046,17 +1087,22 @@ def plan_toplevel(target: str | os.PathLike[str], names: set[str],
     for entry in scandir_sorted(target):
         terv.figyelo.ellenoriz()
         nev_kulcs = norm_key(entry.name, kis_nagy)
-        if terv.bekenhagy(gyerek_kulcs(cel_kulcs, nev_kulcs), nev_kulcs):
+        key = gyerek_kulcs(cel_kulcs, nev_kulcs)
+        if terv.bekenhagy(key, nev_kulcs):
             continue
         if kesz_kulcs(nev_kulcs, kis_nagy) in names:
             continue  # a torrente (a felkesz .!qB valtozata is)
+        if key in terv.vedett_osok:
+            # Melyebben vedett elem van alatta. Ebben a modban nem nezunk
+            # bele: inkabb megtartjuk az egeszet.
+            continue
         # Az utvonal-objektum csak innentol kell: amit fentebb kihagytunk
         # (torrente vagy kivetel), ahhoz felesleges lett volna felepiteni.
         full = gyoker / entry.name
         adat = bejegyzes_adatai(entry)
         if fiatal(adat, terv.beallitas.min_age_days):
             continue
-        if entry.is_symlink():
+        if link_szeru(entry):
             out.append(Candidate(full, False, 0, "nem tartozik torrenthez (link)"))
             continue
         is_dir = entry.is_dir(follow_symlinks=False)
@@ -1110,14 +1156,14 @@ def plan_tree(target: str | os.PathLike[str], roots: set[str], dirs: set[str],
             if kesz_kulcs(key, kis_nagy) in roots:
                 continue  # a torrente: se o, se ami alatta van
             full = path / entry.name
-            if entry.is_symlink():
+            if link_szeru(entry):
                 if key not in dirs:
                     out.append((key, Candidate(
                         full, False, 0, "nem tartozik torrenthez (link)")))
                 continue
             is_dir = entry.is_dir(follow_symlinks=False)
-            if is_dir and key in dirs:
-                # van alatta megtartando elem: bele kell nezni
+            if is_dir and (key in dirs or key in terv.vedett_osok):
+                # van alatta megtartando (vagy vedett) elem: bele kell nezni
                 varolista.append((full, key))
                 continue
             adat = bejegyzes_adatai(entry)
@@ -1424,7 +1470,8 @@ def build_parser() -> argparse.ArgumentParser:
                         action="append", metavar="KONYVTAR",
                         help="a vizsgalando konyvtar; tobbszor is megadhato "
                              "(az egymasba agyazottak vedik egymast)")
-    parser.add_argument("--mod", choices=("felso", "fa"), default="felso",
+    parser.add_argument("--mod", choices=[m.value for m in Mod],
+                        default=Mod.FELSO.value,
                         help="felso: csak a legfelso szint, nevek alapjan "
                              "(alap); fa: teljes konyvtarfa, utvonalak alapjan")
     parser.add_argument("--utvonal", action="append", default=[],

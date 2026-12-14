@@ -8,7 +8,7 @@ megadott könyvtárban – például egy Samba megosztáson – megkeresi azokat
 fájlokat és könyvtárakat, **amikhez már nem tartozik torrent**, és törli őket.
 
 - **grafikus felület** és parancssoros használat is,
-- csak `python3` kell hozzá (3.10+), **külső csomag nélkül**,
+- csak `python3` kell hozzá (3.11+), **külső csomag nélkül**,
 - a saját **`.venv`** környezetében fut (Windowson és Linuxon egyaránt), amit
   az első indításkor magának készít el,
 - **alapból semmit nem töröl**, csak kiírja, mit törölne,
@@ -23,7 +23,7 @@ Kattints duplán a **`qbittorrent_clean.bat`** fájlra. Az indítás mindent
 elintéz:
 
 - megkeresi a Pythont (`py` launcher, majd `python`),
-- ellenőrzi a verziót (3.10 vagy újabb kell),
+- ellenőrzi a verziót (3.11 vagy újabb kell),
 - **elkészíti a saját `.venv` környezetet** a program mappájában (egyszeri,
   pár másodperc), és onnantól mindig abban fut,
 - ellenőrzi a szükséges modulokat (`tkinter` és a szabvány könyvtár),
@@ -97,7 +97,8 @@ A fájlt (mert jelszó is lehet benne) csak a tulajdonos olvashatja.
 A hálózati lekérdezés és a könyvtárak átnézése külön szálon fut, így az ablak
 nem fagy le a nagy megosztásokon sem. A **Megszakítás** gombbal bármikor le
 lehet állítani a munkát: a program két elem között áll meg, tehát félig törölt
-elem nem maradhat utána. A találati listát adagokban tölti fel, így sok tízezer
+elem nem maradhat utána. Ugyanez igaz, ha törlés közben zárod be az ablakot:
+megvárja az éppen folyó elemet (egy újabb bezárás azonnal kilép). A találati listát adagokban tölti fel, így sok tízezer
 soros eredménynél sem „fagy be” az ablak, és közben látszik a haladás.
 
 ## Parancssoros használat
@@ -131,6 +132,11 @@ nevével sem, ezért a program feleslegesnek látná és **törölné**.
 Ezért mindkettőt add meg `--konyvtar`-ral: a vizsgált könyvtárak automatikusan
 **védik egymást**, tehát a `downloads` takarításakor az `rss` mappa érintetlen
 marad, a tartalmát pedig külön, a saját torrentjeihez mérve nézi meg a program.
+
+A védelem mélyebbre is elér: ha a beágyazott könyvtár (vagy a kuka, vagy a
+program saját mappája) nem közvetlenül alatta van, hanem lejjebb
+(`downloads\x\rss`), akkor az `x` mappát sem törli egészben – `felso` módban
+megtartja, `fa` módban belenéz, és csak a valóban felesleges elemeket jelöli.
 
 ## A két üzemmód
 
@@ -230,7 +236,7 @@ Ez nem könyvelés, hanem **hibakeresés**: mikor indult a program, mit nem ért
 el, hány elemet talált, hol állt le.
 
 ```
-2026-08-19 05:41:02  indul: felulet 2.1
+2026-08-19 05:41:02  indul: felulet 2.3
 2026-08-19 05:41:20  a WebUI nem elerheto: Nem sikerult elerni a qBittorrent WebUI-t …
 2026-08-19 05:42:11  atnezve: 148 torrent, 6 felesleges elem (12.4 GB)
 2026-08-19 05:42:19  kesz: 6 elem torolve, 12.4 GB felszabadulva, 0 sikertelen
@@ -259,7 +265,8 @@ kapcsolja ki (a törlési naplóval együtt).
   ugyanazt a nevet), és alapból a kis/nagybetűt sem nézi.
 - A **kétféle perjelet** (`\` és `/`) ugyanannak veszi, így a `fa` mód akkor is
   egyezteti az útvonalakat, ha a qBittorrent Windowson fut.
-- **Szimbolikus linkbe nem lép be**, csak magát a linket törli.
+- **Szimbolikus linkbe nem lép be**, csak magát a linket törli. Windowson a
+  **csatolási pontot (junction)** is linkként kezeli.
 - Egy **átmeneti hálózati hiba** (a NAS épp ébred, a WebUI újraindul, torlódás)
   nem buktatja el a takarítást: a program duplázódó várakozással újrapróbálja
   (`--probak`), és a kiszolgáló `Retry-After` kérését is figyeli – legfeljebb
@@ -333,7 +340,7 @@ A tesztek nincsenek benne: azok szándékosan cserélgetik a program belsejét
 típusellenőrzés csak zajt adna.
 
 Ugyanez fut a GitHubon is minden feltöltésnél
-(`.github/workflows/tesztek.yml`), a 3.10-től a 3.14-ig minden Python
+(`.github/workflows/tesztek.yml`), a 3.11-től a 3.14-ig minden Python
 verzióval.
 
 A felülvizsgálat során talált hiányosságok, a javításuk és a mérések

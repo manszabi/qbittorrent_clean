@@ -502,6 +502,38 @@ check("mashonnan futtatva viszont felesleges elem",
        if c.path.name == "qbittorrent_clean"], ["qbittorrent_clean"])
 shutil.rmtree(sajat)
 
+# --- melyebben fekvo vedett mappa: a szuloje sem torolheto egeszben
+#
+# Ha a masik vizsgalt konyvtar (vagy a kuka, vagy a program mappaja) nem
+# kozvetlenul a vizsgalt konyvtarban van, hanem egy szinttel lejjebb
+# (downloads/x/rss), akkor az "x" egyetlen torrenthez sem tartozik. Korabban
+# ezt egeszben torlendonek latta a program - es vele a vedett mappat is.
+melyen = Path(tempfile.mkdtemp(prefix="qbt-melyen-"))
+(melyen / "tor1").mkdir()
+(melyen / "x" / "rss").mkdir(parents=True)
+(melyen / "x" / "rss" / "film.mkv").write_bytes(b"f")
+(melyen / "x" / "kuka").mkdir()
+(melyen / "x" / "idegen.txt").write_bytes(b"i")
+melyen_tor = [{"hash": "m1", "name": "tor1", "save_path": str(melyen),
+               "content_path": str(melyen / "tor1")}]
+for mod in (q.Mod.FELSO, q.Mod.FA):
+    jeloltek = q.plan_all(
+        melyen_tor, {}, [melyen, melyen / "x" / "rss"],
+        q.Beallitas(mode=mod, extra_protected=(melyen / "x" / "kuka",),
+                    allow_empty=True))
+    nevek_m = names_of(jeloltek, melyen)
+    check(f"{mod} mod: a vedett mappa szulojet nem torli egeszben",
+          "x" in nevek_m, False)
+    check(f"{mod} mod: a vedett mappak tartalma megmarad",
+          [n for n in nevek_m if n.startswith("x/kuka")], [])
+    check(f"{mod} mod: a beagyazott konyvtar sajat talalata megvan",
+          "x/rss/film.mkv" in nevek_m, True)
+check("fa mod: a szulo idegen fajljat viszont megtalalja",
+      "x/idegen.txt" in names_of(q.plan_all(
+          melyen_tor, {}, [melyen, melyen / "x" / "rss"],
+          q.Beallitas(mode=q.Mod.FA, allow_empty=True)), melyen), True)
+shutil.rmtree(melyen)
+
 # --- min-kor: a frissen modositott elemet meghagyja
 cands = q.plan_toplevel(share, names, T(protected=[rss], min_age_days=1))
 check("min-kor 1 nap: a friss elemeket meghagyja", names_of(cands, share), [])
