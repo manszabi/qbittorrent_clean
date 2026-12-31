@@ -54,9 +54,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fnmatch
 import functools
 import getpass
+import glob
+import http.client
 import http.cookiejar
 import itertools
 import json
@@ -73,14 +76,14 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Self
 
 import qbt_naplo
 
-__version__ = "2.3"
+__version__ = "2.4"
 
 API: Final = "/api/v2"
 
@@ -129,6 +132,7 @@ GYOKER_RESZEK: Final = 2
 # (torlodas, ujraindulo kiszolgalo, halozati akadas). A 4xx tobbi tagja - rossz
 # jelszo, nem letezo hivas - hiaba jonne ujra, ugyanaz lenne a valasz.
 UJRAPROBALHATO: Final = frozenset({408, 429, 500, 502, 503, 504})
+HTTP_JOGOSULATLAN: Final = 401          # rossz jelszo (qBittorrent 5.2 ota)
 HTTP_TILTVA: Final = 403                # lejart munkamenet vagy rossz jelszo
 MAX_RETRY_AFTER: Final = 30.0           # a Retry-After fejlecet ennyire vagjuk
 ALAP_PROBAK: Final = 3                  # ennyiszer probalunk egy hivast
@@ -336,33 +340,27 @@ class QbtClient:
             try:
                 return self._keres(path, params, post)
             except urllib.error.HTTPError as exc:
-                body = ""
-                with contextlib.suppress(OSError):  # a valasz mar elszallhatott
-                    body = exc.read().decode("utf-8", "replace").strip()
-                if exc.code == HTTP_TILTVA:
+                if (exc.code == HTTP_TILTVA and ujrabelepes and self.username
+                        and not post):
                     # A qBittorrent egy ido utan elengedi a munkamenetet. Egy
                     # hosszu (fajlonkenti) lekerdezes ebbe konnyen belefut -
                     # ilyenkor eleg ujra bejelentkezni, nem kell elolrol
                     # kezdeni az egeszet. Ha a jelszo rossz, a belepes maga
                     # szall el, ertheto uzenettel.
-                    if ujrabelepes and self.username and not post:
-                        self._ujra_belep()
-                        return self._call(path, params, post,
-                                          ujrabelepes=False)
-                    raise QbtError(
-                        "A WebUI elutasitotta a kerest (403). Rossz jelszo, "
-                        "lejart munkamenet, vagy a WebUI-ban be van kapcsolva "
-                        "a kulso hivatkozas tiltasa."
-                    ) from exc
+                    self._ujra_belep()
+                    return self._call(path, params, post, ujrabelepes=False)
                 if exc.code not in UJRAPROBALHATO:
-                    raise QbtError(
-                        f"HTTP {exc.code} a {path} hivasnal"
-                        + (f": {body}" if body else "")
-                    ) from exc
+                    raise self._vegleges_hiba(exc, path) from exc
                 utolso = exc
-            except urllib.error.URLError as exc:
-                utolso = exc
-            except OSError as exc:
+            except (http.client.InvalidURL, ValueError) as exc:
+                # Elgepelt cim (pl. "http://nas:port"): ujra probalni nincs
+                # ertelme, es nem a halozattal van baj.
+                raise BeallitasHiba(
+                    f"Hibas WebUI cim ({self.base}): {exc}") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                # A HTTPException nem OSError: egy felbeszakadt valasz
+                # (IncompleteRead) vagy egy nem HTTP-t beszelo kiszolgalo
+                # (BadStatusLine) enelkul kezeletlen kivetel lenne.
                 utolso = exc
         if isinstance(utolso, urllib.error.HTTPError):
             raise QbtError(
@@ -376,11 +374,34 @@ class QbtClient:
             ) from utolso
         raise QbtError(f"Halozati hiba a {path} hivasnal: {utolso}") from utolso
 
+    @staticmethod
+    def _vegleges_hiba(exc: urllib.error.HTTPError, path: str) -> QbtError:
+        """Ertheto uzenet egy olyan valaszbol, amit hiaba kernenk ujra."""
+        if exc.code == HTTP_JOGOSULATLAN:
+            return QbtError(
+                "Sikertelen bejelentkezes (401). Ellenorizd a "
+                "felhasznalonevet es a jelszot.")
+        if exc.code == HTTP_TILTVA:
+            return QbtError(
+                "A WebUI elutasitotta a kerest (403). Rossz jelszo, "
+                "lejart munkamenet, vagy a WebUI-ban be van kapcsolva "
+                "a kulso hivatkozas tiltasa.")
+        body = ""
+        # a valasz mar elszallhatott
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            body = exc.read().decode("utf-8", "replace").strip()
+        return QbtError(f"HTTP {exc.code} a {path} hivasnal"
+                        + (f": {body}" if body else ""))
+
     # -- a WebUI hivasai ---------------------------------------------------
 
     def login(self) -> None:
         """Bejelentkezes. Ures felhasznalonevnel kihagyjuk - van, ahol a helyi
-        halozatrol nem ker azonositast a WebUI."""
+        halozatrol nem ker azonositast a WebUI.
+
+        A sikeres valasz a qBittorrent verziojatol fugg: az 5.1-ig "Ok."
+        (hibas jelszonal "Fails.", mindketto 200-as koddal), az 5.2 ota ures
+        (204), a hibas jelszo pedig 401."""
         if not self.username:
             return
         answer = self._call(
@@ -388,7 +409,7 @@ class QbtClient:
             {"username": self.username, "password": self.password or ""},
             post=True,
         ).strip()
-        if answer.lower() != "ok.":
+        if answer and answer.lower() != "ok.":
             raise QbtError(
                 f"Sikertelen bejelentkezes (a WebUI valasza: {answer!r}). "
                 "Ellenorizd a felhasznalonevet es a jelszot."
@@ -664,6 +685,18 @@ def apply_maps(
     return None
 
 
+def tarolasi_utak(torrent: Torrent) -> list[str]:
+    """Ahol a torrent tartalma lehet, a leghosszabb uttal kezdve.
+
+    A kesz torrente a save_path. Ha a qBittorrentben kulon konyvtar van
+    megadva a felkesz letolteseknek, akkor befejezesig a download_path. A
+    ketto egymasban is lehet (/downloads es /downloads/incomplete): ilyenkor
+    a hosszabb a pontosabb, ezert az jon elobb."""
+    utak = {normalize_remote(torrent.get(mezo) or "")
+            for mezo in ("save_path", "download_path")}
+    return sorted(utak - {""}, key=len, reverse=True)
+
+
 def root_name(torrent: Torrent, ignore_case: bool = True) -> str:
     """A torrent gyoker-eleme: az a fajl vagy konyvtar, ami a mentesi
     konyvtarban letrejon. Ha nincs ilyen, ures szoveg.
@@ -676,20 +709,28 @@ def root_name(torrent: Torrent, ignore_case: bool = True) -> str:
     "gyoker-nevnek". Ez korabban azt jelentette, hogy a torrent sajat fajljait
     a program feleslegesnek latta - es letorolte volna oket. Most inkabb
     semmit nem allitunk: a hivo a fajllistabol tudja meg a neveket
-    (gyokertelen_torrentek + owned_names)."""
+    (gyokertelen_torrentek + owned_names).
+
+    A felkesz torrent a letoltesi konyvtaraban van (download_path), nem a
+    mentesiben, ezert mindkettohoz kepest megnezzuk. Korabban csak a mentesi
+    szamitott: a felkesz torrentnel ilyenkor az ut UTOLSO eleme latszott
+    gyokernek, ami egy "Mappa/film.mkv" alaku torrentnel a fajl neve, gyoker-
+    konyvtar nelkulinel pedig maga a letoltesi konyvtar. A program igy az
+    eppen toltodo fajlokat jelolte torlesre.
+
+    Ha a tartalom egyik helyen sincs (eppen athelyezes alatt all), szinten
+    nem talalgatunk: a fajllista megmondja."""
     content = normalize_remote(torrent.get("content_path") or "")
-    save = normalize_remote(torrent.get("save_path") or "").rstrip("/")
-    if content and save:
-        rest = strip_prefix(content, save + "/", ignore_case)
+    if not content:
+        return (torrent.get("name") or "").strip()
+    utak = tarolasi_utak(torrent)
+    for alap in utak:
+        if norm_key(content, ignore_case) == norm_key(alap, ignore_case):
+            return ""  # a fajlok kozvetlenul ebben a konyvtarban vannak
+        rest = strip_prefix(content, alap.rstrip("/") + "/", ignore_case)
         if rest:
-            first = rest.split("/", 1)[0]
-            if first:
-                return first
-        if norm_key(content, ignore_case) == norm_key(save, ignore_case):
-            return ""  # a fajlok kozvetlenul a mentesi konyvtarban vannak
-    if content:
-        return content.rsplit("/", 1)[-1]
-    return (torrent.get("name") or "").strip()
+            return rest.split("/", 1)[0]
+    return "" if utak else content.rsplit("/", 1)[-1]
 
 
 def gyokertelen_torrentek(torrents: Iterable[Torrent],
@@ -741,6 +782,39 @@ def owned_names(
             if elso:
                 names.add(norm_key(elso, ignore_case))
     return names
+
+
+def mentesi_ut_nevek(torrents: Iterable[Torrent],
+                     ignore_case: bool = True) -> set[str]:
+    """A torrentek mentesi utjaiban szereplo konyvtarnevek ('felso' mod).
+
+    Ha egy torrent a /downloads/filmek konyvtarba tolt, de a vizsgalt
+    konyvtarak kozott csak a downloads szerepel, akkor a "filmek" egyetlen
+    torrent nevevel sem egyezik - es a program a benne levo osszes elo
+    torrenttel egyutt torolne. Ebben a modban nem tudjuk, hol van a helyi
+    megfeleloje, ezert a nevet vedjuk: legrosszabb esetben egy ugyanilyen
+    nevu regi mappa megmarad."""
+    utak = {ut for torrent in torrents for ut in tarolasi_utak(torrent)}
+    return {norm_key(resz, ignore_case)
+            for ut in utak for resz in ut.split("/") if resz}
+
+
+def reszfajl_nevek(torrents: Iterable[Torrent]) -> tuple[str, ...]:
+    """A torrentek segedfajljainak neve (.<azonosito>.parts).
+
+    Ha egy torrentbol nem kell minden fajl, a libtorrent a hatarokon atnyulo
+    darabokat egy ilyen rejtett fajlba teszi, kozvetlenul a mentesi
+    konyvtarba. A torrent fajllistajaban nem szerepel, ezert enelkul
+    feleslegesnek latszana - a torlese utan pedig a torrent ujra hianyos
+    lenne. A mar eltavolitott torrentek utan maradt .parts viszont valoban
+    szemet: annak az azonositojat senki nem ismeri.
+
+    A nevben a v1 vagy a (40 jegyre vagott) v2 azonosito all, verziotol es
+    torrenttol fuggoen, ezert mindet felvesszuk."""
+    azonositok = {(torrent.get(mezo) or "")[:40]
+                  for torrent in torrents
+                  for mezo in ("hash", "infohash_v1", "infohash_v2")}
+    return tuple(f".{a}.parts" for a in sorted(azonositok - {""}))
 
 
 def owned_paths(
@@ -857,7 +931,22 @@ def link_szeru(entry: os.DirEntry[str]) -> bool:
 
 
 def entry_size(path: str | os.PathLike[str], is_dir: bool) -> int:
-    """Egy fajl vagy egy egesz konyvtar merete bajtban.
+    """Egy fajl vagy egy egesz konyvtar merete bajtban."""
+    if not is_dir:
+        try:
+            return os.stat(hosszu_ut(path), follow_symlinks=False).st_size
+        except OSError:
+            return 0
+    return konyvtar_adatai(path)[0]
+
+
+def konyvtar_adatai(path: str | os.PathLike[str]) -> tuple[int, float]:
+    """Egy konyvtar teljes merete, es a benne levo legfrissebb modositas.
+
+    A ketto egyutt keszul, mert ugyanaz a bejaras adja. A legfrissebb
+    modositas a --min-kor miatt kell: egy konyvtar sajat ideje csak akkor
+    valtozik, ha KOZVETLENUL benne jon letre vagy tunik el valami, a melyebben
+    irt fajl nem latszik rajta.
 
     Szandekosan os.scandir()-rel jarja be a fat, es a bejegyzes sajat
     stat()-jat kerdezi: Windowson ez a konyvtar beolvasasakor mar megkapott
@@ -866,12 +955,8 @@ def entry_size(path: str | os.PathLike[str], is_dir: bool) -> int:
     nagy megosztason ez a kulonbseg masodpercekben merheto.
 
     Olvashatatlan alkonyvtaron nem akad el: azt a reszt kihagyja."""
-    if not is_dir:
-        try:
-            return os.stat(hosszu_ut(path), follow_symlinks=False).st_size
-        except OSError:
-            return 0
     total = 0
+    legfrissebb = 0.0
     varolista = [os.fspath(path)]
     while varolista:
         aktualis = varolista.pop()
@@ -881,24 +966,39 @@ def entry_size(path: str | os.PathLike[str], is_dir: bool) -> int:
                     try:
                         if link_szeru(entry):
                             continue  # linkbe / junctionbe nem megyunk bele
+                        adat = entry.stat(follow_symlinks=False)
+                        legfrissebb = max(legfrissebb, adat.st_mtime)
                         if entry.is_dir(follow_symlinks=False):
                             varolista.append(
                                 os.path.join(aktualis, entry.name))
                         else:
-                            total += entry.stat(follow_symlinks=False).st_size
+                            total += adat.st_size
                     except OSError:
                         continue
         except OSError:
             continue
-    return total
+    return total, legfrissebb
 
 
-def _meret(path: Path, is_dir: bool, adat: os.stat_result | None) -> int:
-    """Egy talalat merete. Fajlnal a mar meglevo adatbol (nincs ujabb kerdes),
-    konyvtarnal a teljes fa bejarasabol."""
-    if is_dir:
-        return entry_size(path, True)
-    return adat.st_size if adat else 0
+def _jelolt(entry: os.DirEntry[str], full: Path,
+            min_age_days: float) -> Candidate | None:
+    """Egy torrenthez nem tartozo bejegyzesbol torlesre jelolt elem.
+
+    None, ha tul friss (--min-kor). A meret fajlnal a mar meglevo adatbol jon
+    (nincs ujabb kerdes), konyvtarnal a teljes fa bejarasabol - es ilyenkor a
+    kort is a teljes fabol nezzuk: ha barmi friss van benne, marad az egesz."""
+    adat = bejegyzes_adatai(entry)
+    if fiatal(adat, min_age_days):
+        return None
+    if link_szeru(entry):
+        return Candidate(full, False, 0, "nem tartozik torrenthez (link)")
+    if not entry.is_dir(follow_symlinks=False):
+        return Candidate(full, False, adat.st_size if adat else 0,
+                         "nem tartozik torrenthez")
+    meret, legfrissebb = konyvtar_adatai(full)
+    if tul_friss(legfrissebb, min_age_days):
+        return None
+    return Candidate(full, True, meret, "nem tartozik torrenthez")
 
 
 class Kivetelek:
@@ -951,9 +1051,12 @@ def bejegyzes_adatai(entry: os.DirEntry[str]) -> os.stat_result | None:
 
 def fiatal(adat: os.stat_result | None, min_age_days: float) -> bool:
     """Frissen modositott elem: hagyjuk beken (pl. eppen most kerult oda)."""
-    if min_age_days <= 0 or adat is None:
-        return False
-    return (time.time() - adat.st_mtime) < min_age_days * NAP_MP
+    return adat is not None and tul_friss(adat.st_mtime, min_age_days)
+
+
+def tul_friss(mikor: float, min_age_days: float) -> bool:
+    """Igaz, ha a `mikor` idobelyeg a megadott napszamnal frissebb."""
+    return min_age_days > 0 and (time.time() - mikor) < min_age_days * NAP_MP
 
 
 def too_young(path: str | os.PathLike[str], min_age_days: float) -> bool:
@@ -989,7 +1092,7 @@ class Beallitas:
     excludes: tuple[str, ...] = DEFAULT_EXCLUDES
     ignore_case: bool = True
     min_age_days: float = 0.0
-    # Amit a vizsgalt konyvtarakon kivul meg vedeni kell (tipikusan a kuka).
+    # Amit a vizsgalt konyvtarakon kivul meg vedeni kell (a kuka, a naplo).
     extra_protected: tuple[Path, ...] = ()
     allow_empty: bool = False
 
@@ -1098,16 +1201,10 @@ def plan_toplevel(target: str | os.PathLike[str], names: set[str],
             continue
         # Az utvonal-objektum csak innentol kell: amit fentebb kihagytunk
         # (torrente vagy kivetel), ahhoz felesleges lett volna felepiteni.
-        full = gyoker / entry.name
-        adat = bejegyzes_adatai(entry)
-        if fiatal(adat, terv.beallitas.min_age_days):
-            continue
-        if link_szeru(entry):
-            out.append(Candidate(full, False, 0, "nem tartozik torrenthez (link)"))
-            continue
-        is_dir = entry.is_dir(follow_symlinks=False)
-        out.append(Candidate(full, is_dir, _meret(full, is_dir, adat),
-                             "nem tartozik torrenthez"))
+        jelolt = _jelolt(entry, gyoker / entry.name,
+                         terv.beallitas.min_age_days)
+        if jelolt:
+            out.append(jelolt)
     return out
 
 
@@ -1156,21 +1253,18 @@ def plan_tree(target: str | os.PathLike[str], roots: set[str], dirs: set[str],
             if kesz_kulcs(key, kis_nagy) in roots:
                 continue  # a torrente: se o, se ami alatta van
             full = path / entry.name
-            if link_szeru(entry):
-                if key not in dirs:
-                    out.append((key, Candidate(
-                        full, False, 0, "nem tartozik torrenthez (link)")))
-                continue
-            is_dir = entry.is_dir(follow_symlinks=False)
-            if is_dir and (key in dirs or key in terv.vedett_osok):
-                # van alatta megtartando (vagy vedett) elem: bele kell nezni
-                varolista.append((full, key))
-                continue
-            adat = bejegyzes_adatai(entry)
-            if fiatal(adat, terv.beallitas.min_age_days):
-                continue
-            out.append((key, Candidate(full, is_dir, _meret(full, is_dir, adat),
-                                       "nem tartozik torrenthez")))
+            if key in dirs or key in terv.vedett_osok:
+                # Van alatta megtartando (vagy vedett) elem: bele kell nezni.
+                # Linkbe viszont nem megyunk bele, es nem is bantjuk: rajta
+                # keresztul erheto el az, amit meg kell tartani.
+                if link_szeru(entry):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    varolista.append((full, key))
+                    continue
+            jelolt = _jelolt(entry, full, terv.beallitas.min_age_days)
+            if jelolt:
+                out.append((key, jelolt))
     out.sort(key=lambda parost: parost[0])
     return [jelolt for _, jelolt in out]
 
@@ -1256,7 +1350,10 @@ def plan_all(
                          "torolne.")
     kis_nagy = beallitas.ignore_case
     _gyokertelen_ellenorzes(torrents, files_by_hash, kis_nagy)
+    beallitas = replace(
+        beallitas, excludes=(*beallitas.excludes, *reszfajl_nevek(torrents)))
     names = (owned_names(torrents, files_by_hash, kis_nagy)
+             | mentesi_ut_nevek(torrents, kis_nagy)
              if beallitas.mode == Mod.FELSO else set())
     candidates: list[Candidate] = []
     for target in targets:
@@ -1297,6 +1394,8 @@ def force_remove(func: Callable[[Any], Any], path: Any, _exc: object = None) -> 
 
     A meglevo jogokhoz HOZZAADUNK, nem felulirjuk oket: egy konyvtarnak a
     belepesi (x) jog is kell, e nelkul a masodik probalkozas is elszallna."""
+    if not _letezik(path):
+        return  # kozben mas mar eltakaritotta (vagy a lenti ujrakezdes)
     try:
         mode = os.stat(hosszu_ut(path), follow_symlinks=False).st_mode
     except OSError:
@@ -1304,14 +1403,27 @@ def force_remove(func: Callable[[Any], Any], path: Any, _exc: object = None) -> 
     extra = stat.S_IWRITE | stat.S_IREAD
     if stat.S_ISDIR(mode):
         extra |= stat.S_IEXEC
-    with contextlib.suppress(OSError):
-        os.chmod(hosszu_ut(path), stat.S_IMODE(mode) | extra)
-    # Az shutil a konyvtar beolvasasanak hibajara is minket hiv: olyankor a
-    # visszakapott iteratort le kell zarni, kulonben nyitva marad a leiro.
-    result = func(path)
-    close = getattr(result, "close", None)
-    if close is not None:
-        close()
+    if not stat.S_ISLNK(mode):  # a chmod a link CELJANAK jogait irna at
+        with contextlib.suppress(OSError):
+            os.chmod(hosszu_ut(path), stat.S_IMODE(mode) | extra)
+    if func in OLVASO_HIVASOK:
+        # Nem a torles, hanem mar a konyvtar beolvasasa hiusult meg (nincs
+        # olvasasi jog). Az ilyen hivast nem lehet az utvonallal megismetelni -
+        # az os.open() ket parametert var, ezert ez korabban TypeError-ral az
+        # egesz takaritast megallitotta. Ehelyett az imenti jog-potlas utan ezt
+        # az agat kezdjuk ujra; ha az sem segitett, a beolvasas OSError-ja mar
+        # a hivoe, aki sikertelen elemkent jegyzi fel.
+        with os.scandir(hosszu_ut(path)):
+            pass
+        rmtree(path)
+        return
+    func(path)
+
+
+# Az shutil.rmtree ezekkel a hivasokkal jelenti, ha egy konyvtarat nem tudott
+# megnyitni vagy beolvasni (tehat meg nem a torles hiusult meg).
+OLVASO_HIVASOK: Final[tuple[Callable[..., Any], ...]] = (
+    os.open, os.scandir, os.lstat)
 
 
 def rmtree(path: str | os.PathLike[str]) -> None:
@@ -1394,6 +1506,42 @@ def _free_trash_path(dest: Path) -> Path:
     raise AssertionError  # pragma: no cover - a ciklus vegtelen
 
 
+def _athelyez(forras: Path, cel: Path, is_dir: bool) -> None:
+    """Athelyezes a kukaba.
+
+    Azonos koteten ez egyetlen atnevezes. Ha a kuka masik koteten van (a
+    megosztast takaritjuk, a kuka pedig helyi mappa), masolunk, es csak a
+    hianytalan masolat utan torlunk.
+
+    Az shutil.move ezt ket helyen rontana el: az irasvedett fajlt a masolas
+    utan mar nem tudna torolni (felig torolt konyvtar marad utana), a
+    felbeszakadt masolatot pedig (tele a lemez) a kukaban hagyna - es a
+    kovetkezo futas egy ujabb csonka peldanyt tenne melle."""
+    try:
+        os.rename(hosszu_ut(forras), hosszu_ut(cel))
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    try:
+        if is_dir:
+            shutil.copytree(hosszu_ut(forras), hosszu_ut(cel), symlinks=True)
+        else:
+            shutil.copy2(hosszu_ut(forras), hosszu_ut(cel),
+                         follow_symlinks=False)
+    except OSError:
+        with contextlib.suppress(OSError):
+            if cel.is_dir():
+                rmtree(cel)
+            else:
+                remove_file(cel)
+        raise
+    if is_dir:
+        rmtree(forras)
+    else:
+        remove_file(forras)
+
+
 def remove_entry(
     candidate: Candidate,
     target: str | os.PathLike[str],
@@ -1409,12 +1557,14 @@ def remove_entry(
                 rel = Path(path.name)
             dest = _free_trash_path(Path(trash_dir) / rel)
             os.makedirs(hosszu_ut(dest.parent), exist_ok=True)
-            shutil.move(hosszu_ut(path), hosszu_ut(dest))
+            _athelyez(path, dest, candidate.is_dir and not path.is_symlink())
             return True, f"kukaba: {dest}"
         if path.is_symlink() or not candidate.is_dir:
             remove_file(path)
         else:
             rmtree(path)
+        if _letezik(path):  # hibat nem jelzett, megis megmaradt
+            return False, "SIKERTELEN: a torles utan is megvan"
         return True, "torolve"
     except OSError as exc:
         return False, f"SIKERTELEN: {exc}"
@@ -1619,6 +1769,15 @@ def _kuka_elokeszites(args: argparse.Namespace, targets: Sequence[Path],
     return trash_dir
 
 
+def naplo_mintak(naplo: Path) -> tuple[str, ...]:
+    """A torlesi naplo, a lezart peldanyai es az esemenynaplo neve, mintakent.
+
+    Ha a --naplo egy vizsgalt konyvtarba mutat, ezek egyetlen torrenthez sem
+    tartoznak: a takaritas a sajat naplojat torolne le, iras kozben."""
+    to, veg = glob.escape(naplo.stem), glob.escape(naplo.suffix)
+    return (f"{to}{veg}", f"{to}-*{veg}.gz", f"{qbt_naplo.ESEMENY_NEV}*")
+
+
 def _elokeszites(args: argparse.Namespace) -> _Futas:
     """A kapcsolokbol ellenorzott futas. Hiba eseten QbtError vagy ValueError."""
     ignore_case = not args.case_sensitive
@@ -1630,13 +1789,19 @@ def _elokeszites(args: argparse.Namespace) -> _Futas:
     if not args.no_default_excludes:
         excludes += DEFAULT_EXCLUDES
 
+    vedett = [trash_dir] if trash_dir else []
+    if args.naplo and not args.no_naplo:
+        naplo = normalize_target(args.naplo)
+        vedett.append(naplo.parent)
+        excludes += naplo_mintak(naplo)
+
     beallitas = Beallitas(
         mode=Mod(args.mod),
         maps=maps,
         excludes=excludes,
         ignore_case=ignore_case,
         min_age_days=args.min_age,
-        extra_protected=(trash_dir,) if trash_dir else (),
+        extra_protected=tuple(vedett),
         allow_empty=args.allow_empty,
     )
     halozat = Halozat(timeout=args.timeout, probak=args.probak,

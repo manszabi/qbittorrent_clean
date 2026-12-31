@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A tesztek csak olvassak a repot: irasi jog egyik feladatnak sem kell.
+permissions:
+  contents: read
+
 jobs:
   teszt:
     runs-on: ubuntu-latest
@@ -43,7 +47,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: pip install ruff
+      # A verzio kotve van, ugyanazert, amiert lent a mypy-e.
+      - run: pip install "ruff~=0.16.9"
       - run: ruff check .
 
   # Tipusellenorzes. A beallitasa (mit nez, milyen szigoruan) a
