@@ -52,6 +52,8 @@ class Viselkedes:
         self.retry_after = None     # a 503 melle kuldott Retry-After fejlec
         self.lejart_munkamenet = 0  # ennyi kovetkezo GET-re 403, es kilep
         self.keses = 0.0            # a fajllista-lekeres ennyit varjon (mp)
+        self.uj_belepes = False     # qBittorrent 5.2+: 204, hibanal 401
+        self.csonka_valaszok = 0    # ennyi kovetkezo GET valasza szakad meg
         self.fajl_hivasok = 0
         self.belepesek = 0
         self.egyszerre = 0          # eppen hany fajllista-lekeres fut
@@ -97,6 +99,14 @@ def start_server(torrents=None, files=None, user=USER, password=PASSWORD,
                     Handler.logged_in = False  # ujra be kell jelentkezni
                     self._send(403, "Forbidden")
                     return True
+                if allapot.csonka_valaszok > 0:
+                    allapot.csonka_valaszok -= 1
+                    self.send_response(200)
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.write(b"[")
+                    self.close_connection = True
+                    return True
                 if allapot.atmeneti_hibak > 0:
                     allapot.atmeneti_hibak -= 1
                     fejlecek = ([("Retry-After", str(allapot.retry_after))]
@@ -113,7 +123,15 @@ def start_server(torrents=None, files=None, user=USER, password=PASSWORD,
                       and form.get("password", [""])[0] == password)
                 with allapot.zar:
                     allapot.belepesek += 1
-                if ok:
+                if allapot.uj_belepes:
+                    Handler.logged_in = Handler.logged_in or ok
+                    self.send_response(204 if ok else 401)
+                    if ok:
+                        self.send_header("Set-Cookie",
+                                         "QBT_SID_8080=teszt; path=/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif ok:
                     Handler.logged_in = True
                     self.send_response(200)
                     self.send_header("Set-Cookie", "SID=teszt; path=/")

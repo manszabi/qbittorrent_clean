@@ -56,6 +56,10 @@ OSZLOPOK: Final = ("ido", "muvelet", "tipus", "meret_bajt", "konyvtar", "nev",
 FEJLEC: Final = "\t".join(OSZLOPOK)
 IDO_ALAK: Final = "%Y-%m-%d %H:%M:%S"
 
+# Ami UTF-8-ban nem irhato le (hibas kodolasu fajlnev), az \xNN alakban
+# kerul a naploba.
+HIBAS_BETU: Final = "backslashreplace"
+
 
 def naplo_konyvtar() -> Path:
     """A naplo helye: Windowson az AppData, maskepp az XDG szerinti allapot-
@@ -104,7 +108,11 @@ class HetiMeretRotalo(BaseRotatingHandler):
         self.max_bytes = max_bytes
         self.backup_count = backup_count
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
-        super().__init__(str(filename), "a", encoding=encoding, delay=False)
+        # A backslashreplace a hibas kodolasu fajlnevek miatt kell (Linuxon
+        # barmilyen bajtsor lehet nev): enelkul eppen az ilyen elem torlese
+        # maradna ki a naplobol.
+        super().__init__(str(filename), "a", encoding=encoding, delay=False,
+                         errors=HIBAS_BETU)
         self.hatarido = _kovetkezo_hetfo(datetime.fromtimestamp(self._kezdet()))
 
     def _kezdet(self) -> float:
@@ -133,7 +141,8 @@ class HetiMeretRotalo(BaseRotatingHandler):
             self.stream = self._open()
         uzenet = self.format(record) + self.terminator
         self.stream.seek(0, os.SEEK_END)
-        return self.stream.tell() + len(uzenet.encode("utf-8")) > self.max_bytes
+        hossz = len(uzenet.encode("utf-8", HIBAS_BETU))
+        return self.stream.tell() + hossz > self.max_bytes
 
     def _rotalt_nev(self) -> Path:
         """Szabad nev a lezart fajlnak:
@@ -259,7 +268,7 @@ def esemenyek_indul(path: str | os.PathLike[str] | None = None) -> Path | None:
         cel.parent.mkdir(parents=True, exist_ok=True)
         kezelo = RotatingFileHandler(
             str(cel), maxBytes=ESEMENY_MERET, backupCount=ESEMENY_TARTAS,
-            encoding="utf-8")
+            encoding="utf-8", errors=HIBAS_BETU)
     except OSError:
         return None
     kezelo.setFormatter(logging.Formatter("%(asctime)s  %(message)s",

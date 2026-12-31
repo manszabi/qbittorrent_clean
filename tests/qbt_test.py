@@ -320,6 +320,42 @@ check("lejart munkamenet utan is megvannak a torrentek",
       len(kliens2.torrents()), 3)
 check("mert kozben ujra bejelentkezett", viselkedes.belepesek, belepesek + 1)
 
+# --- qBittorrent 5.2+: a sikeres belepes ures valasz (204), a hibas 401
+viselkedes.uj_belepes = True
+uj_kliens = q.QbtClient(URL2, USER, PASSWORD, q.Halozat(timeout=5))
+try:
+    uj_kliens.login()
+    check("5.2+: az ures valasz is sikeres belepes",
+          len(uj_kliens.torrents()), 3)
+except q.QbtError as exc:
+    check("5.2+: az ures valasz is sikeres belepes", str(exc), "nincs hiba")
+try:
+    q.QbtClient(URL2, USER, "rossz", q.Halozat(timeout=5)).login()
+    check("5.2+: a hibas jelszot felismeri", "nem dobott hibat", "QbtError")
+except q.QbtError as exc:
+    check_true("5.2+: a hibas jelszot felismeri", "jelszot" in str(exc), exc)
+viselkedes.uj_belepes = False
+
+# --- felbeszakadt valasz: nem kezeletlen kivetel, hanem ujraprobalkozas
+viselkedes.csonka_valaszok = 1
+check("felbeszakadt valasz utan ujraprobalja", len(kliens2.torrents()), 3)
+viselkedes.csonka_valaszok = 99
+try:
+    q.QbtClient(URL2, "", "", q.Halozat(timeout=5, probak=1)).version()
+    check("vegig felbeszakado valasz: ertheto hiba", "nem dobott hibat",
+          "QbtError")
+except q.QbtError:
+    check("vegig felbeszakado valasz: ertheto hiba", "QbtError", "QbtError")
+viselkedes.csonka_valaszok = 0
+
+# --- elgepelt cim: beallitasi hiba (2-es kilepesi kod), nem halozati
+for rossz_cim in ("http://nas:port", "http://[::1", "http://na s:80"):
+    try:
+        q.QbtClient(rossz_cim).version()
+        check(f"hibas cim: {rossz_cim}", "nem dobott hibat", "BeallitasHiba")
+    except q.BeallitasHiba:
+        check(f"hibas cim: {rossz_cim}", "BeallitasHiba", "BeallitasHiba")
+
 # --- fajllistak parhuzamos lekerese
 viselkedes.keses = 0.15
 hashek = [f"h{i}" for i in range(8)]
@@ -431,6 +467,68 @@ cands_veszely = q.plan_toplevel(share, names, T())
 check("vedelem nelkul az rss is aldozat lenne",
       "rss" in names_of(cands_veszely, share), True)
 
+# --- a teljes terv viszont a torrentek mentesi utjanak neveit is ismeri
+check("mentesi ut nevei", q.mentesi_ut_nevek(TORRENTS), {"downloads", "rss"})
+check("felsorolatlan mentesi konyvtar: az elo torrentek mappaja megmarad",
+      names_of(q.plan_all(TORRENTS, {}, [share]), share),
+      ["Regi.Film.2011", "arvalt.mkv"])
+check("torrent nelkuli almappat viszont tovabbra is csak a felsorolas ved",
+      "rss" in names_of(q.plan_all(TORRENTS[:2], {}, [share]), share), True)
+
+# --- .<azonosito>.parts: a reszlegesen letoltott torrentek segedfajlja
+V2 = "f" * 64
+reszleges = [*TORRENTS, {"hash": "ddd", "infohash_v1": "", "infohash_v2": V2,
+                         "name": "Reszleges", "save_path": "/downloads",
+                         "content_path": "/downloads/Reszleges"}]
+for nev in (".aaa.parts", f".{V2[:40]}.parts", ".nincsmar.parts"):
+    (share / nev).write_bytes(b"p" * 8)
+for mod in (q.Mod.FELSO, q.Mod.FA):
+    check(f"{mod} mod: csak a gazdatlan .parts felesleges",
+          [n for n in names_of(q.plan_all(
+              reszleges, {}, [share, rss],
+              q.Beallitas(mode=mod, maps=(("/downloads", str(share)),))),
+              share) if n.endswith(".parts")], [".nincsmar.parts"])
+for ut in share.glob(".*.parts"):
+    ut.unlink()
+
+# --- felkesz torrent kulon letoltesi konyvtarban (download_path)
+#
+# A content_path ilyenkor a letoltesi konyvtarba mutat. Korabban a gyoker-nevet
+# csak a mentesi konyvtarhoz kepest kerestuk, ezert az eppen toltodo mappa
+# (illetve a gyoker nelkuli torrent osszes fajlja) torlendonek latszott.
+felkesz_kvt = Path(tempfile.mkdtemp(prefix="qbt-felkesz-"))
+(felkesz_kvt / "Mappa").mkdir()
+(felkesz_kvt / "Mappa" / "film.mkv.!qB").write_bytes(b"m")
+(felkesz_kvt / "a.mkv.!qB").write_bytes(b"a")
+(felkesz_kvt / "b.mkv").write_bytes(b"b")
+(felkesz_kvt / "szemet.mkv").write_bytes(b"x")
+felkeszek = [
+    # egyetlen fajl egy mappaban: a content_path magara a fajlra mutat
+    {"hash": "f1", "name": "film", "save_path": "/kesz",
+     "download_path": str(felkesz_kvt),
+     "content_path": str(felkesz_kvt / "Mappa" / "film.mkv")},
+    # tobb fajl, gyoker-konyvtar nelkul: a content_path a letoltesi konyvtar
+    {"hash": "f2", "name": "ket fajl", "save_path": "/kesz",
+     "download_path": str(felkesz_kvt), "content_path": str(felkesz_kvt)}]
+check("felkesz egyfajlos torrent gyokere a mappaja",
+      q.root_name(felkeszek[0]), "Mappa")
+check("felkesz gyokertelen torrenthez fajllista kell",
+      q.kell_fajllista(felkeszek, [felkesz_kvt], q.Beallitas(), False), ["f2"])
+for mod in (q.Mod.FELSO, q.Mod.FA):
+    check(f"{mod} mod: az eppen toltodo fajlokhoz nem nyul",
+          names_of(q.plan_all(felkeszek, {"f2": ["a.mkv", "b.mkv"]},
+                              [felkesz_kvt], q.Beallitas(mode=mod)),
+                   felkesz_kvt), ["szemet.mkv"])
+shutil.rmtree(felkesz_kvt)
+
+check("egymasba agyazott letoltesi konyvtar: a pontosabb ut nyer",
+      q.root_name({"name": "x", "save_path": "/downloads",
+                   "download_path": "/downloads/incomplete",
+                   "content_path": "/downloads/incomplete/Film"}), "Film")
+check("athelyezes alatt allo torrent: nem talalgat",
+      q.root_name({"name": "x", "save_path": "/a", "download_path": "/b",
+                   "content_path": "/c/valami"}), "")
+
 # --- kis/nagybetu: a Samba maskepp irhatja
 big = Path(tmp) / "downloads" / "FILM.EGY.2024"
 check("kis-nagybetu: azonos nevet megtart",
@@ -538,6 +636,27 @@ shutil.rmtree(melyen)
 cands = q.plan_toplevel(share, names, T(protected=[rss], min_age_days=1))
 check("min-kor 1 nap: a friss elemeket meghagyja", names_of(cands, share), [])
 
+# A konyvtar sajat ideje nem mutatja, ha MELYEBBEN valtozott benne valami.
+regi_ido = time.time() - 30 * q.NAP_MP
+regi_mappa = Path(tempfile.mkdtemp(prefix="qbt-kor-"))
+(regi_mappa / "Sajat" / "2024").mkdir(parents=True)
+(regi_mappa / "Sajat" / "2024" / "uj.mkv").write_bytes(b"u")
+(regi_mappa / "Regi").mkdir()
+(regi_mappa / "Regi" / "regi.mkv").write_bytes(b"r")
+for ut in (regi_mappa / "Sajat" / "2024", regi_mappa / "Sajat",
+           regi_mappa / "Regi" / "regi.mkv", regi_mappa / "Regi"):
+    os.utime(ut, (regi_ido, regi_ido))
+check("min-kor: a melyebben levo friss fajl is megved",
+      names_of(q.plan_toplevel(regi_mappa, set(), T(min_age_days=7)),
+               regi_mappa), ["Regi"])
+check("min-kor: a 'fa' modban is",
+      names_of(q.plan_tree(regi_mappa, set(), set(), T(min_age_days=7)),
+               regi_mappa), ["Regi"])
+check("min-kor nelkul mindketto felesleges",
+      names_of(q.plan_toplevel(regi_mappa, set(), T()), regi_mappa),
+      ["Regi", "Sajat"])
+shutil.rmtree(regi_mappa)
+
 # --- melyen agazo fa: a bejaras nem lehet rekurziv (RecursionError)
 #
 # A rekurzios korlatot ideiglenesen lejjebb vesszuk, kulonben a probahoz olyan
@@ -629,6 +748,42 @@ check("force_remove: a konyvtar bejarhato marad",
 check("force_remove: es irhato is lett",
       bool(stat.S_IMODE(os.stat(str(zart)).st_mode) & stat.S_IWUSR), True)
 shutil.rmtree(str(zart))
+
+# --- olvashatatlan alkonyvtar a torolt konyvtarban
+#
+# Az shutil ilyenkor nem a torles, hanem az os.open() / os.scandir() hibajat
+# jelzi. Az os.open()-t az utvonallal ujrahivva TypeError lett, ami az egesz
+# takaritast megallitotta a felenel. A teszt rootkent is fut, ezert a hibat
+# magunk idezzuk elo: az elso megnyitas "nem sikerul".
+zart = Path(tmp) / "zart2"
+(zart / "Subs").mkdir(parents=True)
+(zart / "Subs" / "a.srt").write_bytes(b"x")
+for hivas in (os.open, os.scandir, os.lstat):
+    (zart / "Subs").mkdir(exist_ok=True)
+    q.force_remove(hivas, str(zart / "Subs"),
+                   PermissionError(13, "Hozzaferes megtagadva"))
+    check(f"force_remove: {hivas.__name__} hibaja utan az agat ujrakezdi",
+          (zart / "Subs").exists(), False)
+check("force_remove: a mar eltunt elem nem hiba",
+      q.force_remove(os.rmdir, str(zart / "Subs")), None)
+celpont = zart / "celpont.txt"
+celpont.write_bytes(b"c")
+os.chmod(celpont, 0o400)
+(zart / "link").symlink_to(celpont)
+q.force_remove(os.unlink, str(zart / "link"))
+check("force_remove: link torlesekor a cel jogai nem valtoznak",
+      stat.S_IMODE(celpont.stat().st_mode), 0o400)
+shutil.rmtree(str(zart))
+
+# amit a torles hiba nelkul megis otthagyott, az nem "torolve"
+maradek = Path(tmp) / "maradek"
+maradek.mkdir()
+eredeti_rmtree = q.rmtree
+q.rmtree = lambda _ut: None
+check("remove_entry: a megmaradt elemet nem jelenti toroltnek",
+      q.remove_entry(q.Candidate(maradek, True, 0), tmp)[0], False)
+q.rmtree = eredeti_rmtree
+maradek.rmdir()
 
 check("owner_target: ures konyvtarlista sem szall el",
       q.owner_target(Path("/a/b/c.mkv"), []), Path("/a/b"))
@@ -875,6 +1030,57 @@ check("kuka: az azonos nevu elem nem irta felul az elsot",
 shutil.rmtree(str(forras))
 shutil.rmtree(str(kuka2))
 
+# kuka masik koteten: masolas, majd torles - az irasvedett fajlokkal egyutt
+mk = Path(tmp) / "masik-kotet"
+(mk / "forras" / "Mappa").mkdir(parents=True)
+(mk / "forras" / "Mappa" / "ro.mkv").write_bytes(b"r" * 5)
+os.chmod(mk / "forras" / "Mappa" / "ro.mkv", 0o444)
+(mk / "forras" / "egy.mkv").write_bytes(b"e")
+eredeti_rename = os.rename
+
+
+def masik_kotet(*_a, **_kw):
+    raise OSError(18, "Invalid cross-device link")   # errno.EXDEV
+
+
+os.rename = masik_kotet
+try:
+    ok1, _ = q.remove_entry(q.Candidate(mk / "forras" / "Mappa", True, 5),
+                            mk / "forras", mk / "kuka")
+    ok2, _ = q.remove_entry(q.Candidate(mk / "forras" / "egy.mkv", False, 1),
+                            mk / "forras", mk / "kuka")
+    check("kuka masik koteten: sikeres", (ok1, ok2), (True, True))
+    check("kuka masik koteten: a forrasbol eltunt",
+          list((mk / "forras").iterdir()), [])
+    check("kuka masik koteten: a tartalom megvan",
+          (mk / "kuka" / "Mappa" / "ro.mkv").read_bytes(), b"r" * 5)
+
+    # tele a lemez: a csonka masolat nem maradhat a kukaban, a forras igen
+    (mk / "forras" / "Teli").mkdir()
+    (mk / "forras" / "Teli" / "x.mkv").write_bytes(b"x")
+    eredeti_copytree = shutil.copytree
+
+    def teli_lemez(_honnan, hova, **_kw):
+        os.makedirs(hova)
+        raise OSError(28, "No space left on device")
+
+    shutil.copytree = teli_lemez
+    try:
+        ok3, uzenet = q.remove_entry(
+            q.Candidate(mk / "forras" / "Teli", True, 1), mk / "forras",
+            mk / "kuka")
+    finally:
+        shutil.copytree = eredeti_copytree
+    check_true("tele lemez: sikertelennek jelenti",
+               not ok3 and "SIKERTELEN" in uzenet, uzenet)
+    check("tele lemez: a csonka masolat nem marad a kukaban",
+          (mk / "kuka" / "Teli").exists(), False)
+    check("tele lemez: a forras ep",
+          (mk / "forras" / "Teli" / "x.mkv").exists(), True)
+finally:
+    os.rename = eredeti_rename
+shutil.rmtree(str(mk))
+
 # 'fa' mod megfeleltetes nelkul: nem talal torrent-elemet, ezert leall
 code, out = run_main(base + ["--mod", "fa", "--torol", "--igen"])
 check("main: fa mod rossz utvonallal leall", code, 2)
@@ -917,6 +1123,29 @@ check_true("main: rogziti az eredmenyt is", "kesz:" in esemeny_szoveg,
            esemeny_szoveg)
 check("main: a jelszo NEM kerul az esemenynaploba",
       PASSWORD in esemeny_szoveg, False)
+
+# A vizsgalt konyvtarba iranyitott naplot a takaritas ne torolje le: se a
+# mappajat, se - ha egyenesen a konyvtarban van - magat a fajlt.
+(share / "naplok").mkdir()
+(share / "torlesek-2026-08-14_172345_871204.log.gz").write_bytes(b"z")
+(share / "esemenyek.log.1").write_bytes(b"e")
+for hova in (share / "naplok" / "torlesek.log", share / "torlesek.log"):
+    (share / "valodi.szemet.mkv").write_bytes(b"v")
+    for _ in range(2):  # masodszorra a naplo mar a konyvtarban van
+        code, out = run_main(base + ["--torol", "--igen", "--kivetel", ".kuka",
+                                     "--naplo", str(hova)])
+    check(f"main: a sajat naplojat meghagyja ({hova.parent.name})",
+          (hova.is_file(), hova.with_name("esemenyek.log").is_file()),
+          (True, True))
+    check("main: a szemetet kozben letorli",
+          (share / "valodi.szemet.mkv").exists(), False)
+check("main: a lezart naplok is megmaradnak",
+      ((share / "torlesek-2026-08-14_172345_871204.log.gz").exists(),
+       (share / "esemenyek.log.1").exists()), (True, True))
+shutil.rmtree(share / "naplok", ignore_errors=True)
+for nev in ("torlesek.log", "esemenyek.log", "esemenyek.log.1",
+            "torlesek-2026-08-14_172345_871204.log.gz"):
+    (share / nev).unlink()
 
 # --nincs-naplo eseten ne keszuljon semmi
 (share / "naplo.nelkul.mkv").write_bytes(b"n" * 8)

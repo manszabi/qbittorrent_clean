@@ -11,6 +11,11 @@ rem      set "TOROL=--torol --igen"
 rem  Az --igen azert kell, mert utemezett futtataskor nincs, aki valaszoljon a
 rem  megerosito kerdesre - enelkul a program inkabb leall.
 rem
+rem  A Feladatutemezoben /utemezve parameterrel vedd fel:
+rem      qbt_takaritas.bat /utemezve
+rem  Igy a vegen nem var billentyure. Utemezve nincs, aki lenyomja: a feladat
+rem  "Fut" allapotban ragadna, es a kovetkezo inditasok sorra elmaradnanak.
+rem
 rem  A program itt is a sajat .venv kornyezeteben fut: ha meg nincs,
 rem  a qbt_cleanup.py elso dolga elkesziteni.
 rem
@@ -19,6 +24,9 @@ rem  blokk sem - lasd a qbittorrent_clean.bat magyarazatat.
 rem ---------------------------------------------------------------------------
 
 cd /d "%~dp0"
+
+set "SZUNET=pause"
+if /i "%~1"=="/utemezve" set "SZUNET=rem"
 
 rem --- Beallitasok ------------------------------------------------------------
 set "URL=http://192.168.1.38:30024/"
@@ -51,7 +59,7 @@ rem Kikapcsolas:       set "NAPLO=--nincs-naplo"
 set "NAPLO="
 
 echo ============================================================
-echo   qBittorrent takarito - parancssor   [indito v4]
+echo   qBittorrent takarito - parancssor   [indito v5]
 echo ============================================================
 echo.
 
@@ -67,28 +75,33 @@ echo  Telepitsd innen: https://www.python.org/downloads/
 echo  Ha szerinted mar telepitve van, kapcsold ki a Windows sajat python.exe
 echo  hivatkozasat: Gepbeallitasok - Alkalmazasok - Specialis
 echo  alkalmazasbeallitasok - Alkalmazasvegrehajtasi alnevek.
+set "KOD=1"
 goto :hiba
 
 :python_megvan
 if not exist "qbt_cleanup.py" goto :nincs_program
 %PY% qbt_cleanup.py --url "%URL%" --user "%FELHASZNALO%" %KONYVTARAK% %KUKA% %HATAR% %NAPLO% %TOROL%
-if errorlevel 1 goto :hiba
+rem A program kilepesi kodja (1 = hiba, 2 = biztonsagi leallas) a hivoe: a
+rem Feladatutemezoben ez latszik a "Legutobbi futas eredmenye" oszlopban.
+set "KOD=%ERRORLEVEL%"
+if not "%KOD%"=="0" goto :hiba
 echo.
 echo [OK]   Kesz.
 echo.
-pause
+%SZUNET%
 endlocal
 exit /b 0
 
 :nincs_program
 echo [HIBA] Nem talalom a qbt_cleanup.py fajlt ebben a mappaban:
 echo        %CD%
+set "KOD=1"
 goto :hiba
 
 :hiba
 echo.
 echo [FIGYELEM] Nezd at a fenti sorokat.
 echo.
-pause
-endlocal
-exit /b 1
+%SZUNET%
+rem Egy sorban: a %KOD% meg az endlocal elott behelyettesitodik.
+endlocal & exit /b %KOD%

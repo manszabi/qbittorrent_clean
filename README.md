@@ -86,7 +86,9 @@ Fentről lefelé:
 4. **Mit törölne? (próba)** – ez még nem töröl semmit, csak listáz.
 5. A találati lista minden sora **kipipálható**: kattints a bal szélső ✓
    oszlopra, vagy használd a *Mindet ki/be* gombot. A **Kipipáltak törlése**
-   csak a bepipált sorokra vonatkozik, és külön rákérdez.
+   csak a bepipált sorokra vonatkozik, és külön rákérdez. Ha a lista már
+   10 percnél régebbi, erre is figyelmeztet: az azóta felvett torrentek
+   fájljai még feleslegesnek látszanak benne.
 
 A beállítások kilépéskor automatikusan elmentődnek (Windowson az
 `%APPDATA%\qbittorrent_clean\beallitasok.json` fájlba), és induláskor
@@ -104,7 +106,8 @@ soros eredménynél sem „fagy be” az ablak, és közben látszik a haladás.
 ## Parancssoros használat
 
 Ütemezett futtatáshoz (Feladatütemező) vagy ha nincs kedved kattintgatni. A
-`qbt_takaritas.bat` ezt indítja; közvetlenül így néz ki (Windows):
+`qbt_takaritas.bat` ezt indítja (ütemezve: `qbt_takaritas.bat /utemezve`, lásd
+[lentebb](#ütemezett-futtatás)); közvetlenül így néz ki (Windows):
 
 ```bat
 python qbt_cleanup.py --url http://192.168.1.38:30024/ --user admin ^
@@ -127,7 +130,9 @@ ugyanaz a parancs a végén `--torol`.
 
 A `\\192.168.1.38\downloads\rss` a `downloads` **alkönyvtára**. Ha csak a
 `downloads`-ot vizsgálnád, az `rss` mappa neve nem egyezne egyetlen torrent
-nevével sem, ezért a program feleslegesnek látná és **törölné**.
+nevével sem. Amíg van olyan torrent, ami oda tölt, a program a mentési útból
+tudja, hogy a mappa él, és megtartja (`felso` módban a neve, `fa` módban az
+útvonala alapján) – de ha éppen egy sincs, feleslegesnek látja és **törli**.
 
 Ezért mindkettőt add meg `--konyvtar`-ral: a vizsgált könyvtárak automatikusan
 **védik egymást**, tehát a `downloads` takarításakor az `rss` mappa érintetlen
@@ -176,7 +181,7 @@ nem bánt.
 | `--pontos` | `fa` módban fájlonkénti összevetés. |
 | `--kivetel MINTA` | Amit soha ne bántson (pl. `--kivetel "*.nfo"`), többször is. |
 | `--nincs-gyari-kivetel` | A gyári védett lista kikapcsolása (lásd lent). |
-| `--min-kor NAP` | Csak az ennél régebben módosított elemeket törli. Hasznos, ha épp most raktál oda valamit. |
+| `--min-kor NAP` | Csak az ennél régebben módosított elemeket törli. Hasznos, ha épp most raktál oda valamit. Könyvtárnál a benne lévő legfrissebb fájl számít, bármilyen mélyen van. |
 | `--kuka KONYVTAR` | Törlés helyett ide mozgat. A kuka önmagát nem eszi meg. |
 | `--naplo FAJL` | A törlési napló helye (alap: lásd lent). |
 | `--nincs-naplo` | Ne vezessen törlési naplót. |
@@ -236,7 +241,7 @@ Ez nem könyvelés, hanem **hibakeresés**: mikor indult a program, mit nem ért
 el, hány elemet talált, hol állt le.
 
 ```
-2026-08-19 05:41:02  indul: felulet 2.3
+2026-08-19 05:41:02  indul: felulet 2.4
 2026-08-19 05:41:20  a WebUI nem elerheto: Nem sikerult elerni a qBittorrent WebUI-t …
 2026-08-19 05:42:11  atnezve: 148 torrent, 6 felesleges elem (12.4 GB)
 2026-08-19 05:42:19  kesz: 6 elem torolve, 12.4 GB felszabadulva, 0 sikertelen
@@ -260,7 +265,14 @@ kapcsolja ki (a törlési naplóval együtt).
   fájlokat feleslegesnek lássa.
 - A **félkész** letöltéseket megtartja: a `.!qB` végződésű fájlokat és a
   torrent ideiglenes (`download_path`) könyvtárát is a torrenthez tartozónak
-  veszi – mindkét üzemmódban.
+  veszi – mindkét üzemmódban. A félkész torrent gyökerét ehhez a könyvtárhoz
+  méri, nem a végleges mentési helyhez.
+- A torrentek **segédfájljait** (`.<azonosító>.parts`) is megtartja. Ezekben a
+  libtorrent a ki nem jelölt fájlok darabjait őrzi, a fájllistában viszont nem
+  szerepelnek. A már eltávolított torrentek után maradt `.parts` fájl szemét,
+  azt törli.
+- A **qBittorrent 5.2** óta megváltozott bejelentkezési választ is ismeri
+  (üres 204-es válasz, rossz jelszónál 401), és a korábbiakat is.
 - Az **ékezetes neveket** egységesíti (a Samba és a macOS másképp kódolhatja
   ugyanazt a nevet), és alapból a kis/nagybetűt sem nézi.
 - A **kétféle perjelet** (`\` és `/`) ugyanannak veszi, így a `fa` mód akkor is
@@ -279,6 +291,10 @@ kapcsolja ki (a törlési naplóval együtt).
   néhány tucat esik ide: a többi lekérdezése fölösleges hálózati forduló lenne.
 - Hiba esetén (nem elérhető WebUI, rossz jelszó, olvashatatlan könyvtár)
   **nem töröl semmit**.
+- Ha a **kuka másik köteten** van, előbb hiánytalanul átmásolja az elemet, és
+  csak utána töröl. Ha közben elfogy a hely, a csonka másolatot takarítja el, az
+  eredeti érintetlen marad.
+- A `--naplo` mappáját akkor sem törli, ha az egy vizsgált könyvtárban van.
 - A gyökérkönyvtárat (`/`, `C:\`) nem hajlandó takarítani; a megosztás gyökere
   (`\\gép\megosztás`) viszont rendben van.
 - A **saját mappáját** sosem törli. Ha valaki a takarítót magába a letöltési
@@ -295,7 +311,16 @@ kapcsolja ki (a törlési naplóval együtt).
 ## Ütemezett futtatás
 
 Ehhez `--igen` kell (különben rákérdezne), és a jelszót érdemes környezeti
-változóban átadni. Windows Feladatütemezőhöz például:
+változóban átadni.
+
+Windowson a legegyszerűbb a `qbt_takaritas.bat`: írd át benne a beállításokat
+(alapból csak próbál, nem töröl), és a Feladatütemezőben **`/utemezve`**
+argumentummal vedd fel. Enélkül a végén billentyűre várna – ütemezve nincs, aki
+lenyomja, a feladat „Fut" állapotban ragad, és a következő indítások
+elmaradnak. A kilépési kódja a programé, ez látszik a „Legutóbbi futás
+eredménye" oszlopban.
+
+Vagy közvetlenül:
 
 ```bat
 set QBT_PASSWORD=titkos
@@ -353,12 +378,11 @@ megmaradnak, az `rss` alkönyvtár védve van, hiba esetén pedig semmi nem vés
 
 | Teszt | Mit vizsgál |
 |-------|-------------|
-| `bat_test.py` | A Windows parancsfájlok: CRLF sorvég, ékezetmentesség, nincs többsoros zárójeles blokk, minden `goto`-nak van címkéje, minden `%VÁLTOZÓ%` létezik, a hivatkozott fájlok léteznek. (Ezek nélkül a `cmd.exe` menet közben, félrevezető helyen száll el.) |
+| `bat_test.py` | A Windows parancsfájlok: CRLF sorvég, ékezetmentesség, nincs többsoros zárójeles blokk, minden `goto`-nak van címkéje, minden `%VÁLTOZÓ%` létezik, a hivatkozott fájlok léteznek, ütemezve nincs várakozás a végén. (Ezek nélkül a `cmd.exe` menet közben, félrevezető helyen száll el.) |
 | `indit_test.py` | Az indító függőség-ellenőrzései: verzió, hiányzó modul, `requirements.txt` értelmezése, `pip` újrapróbálkozás (`--user`, illetve `ensurepip` a saját környezetben), hiányos mappa, átváltás a `.venv`-re. |
 | `kornyezet_test.py` | A saját `.venv`: útvonalak mindkét rendszerre, mikor kell átváltani, valódi környezet létrehozása és az, hogy a gyerekfolyamat tényleg abból indul. |
 | `qbt_test.py` | A motor: útvonal-kezelés (kétféle ékezet-kódolás, kétféle perjel), a két üzemmód, kuka, biztonsági fékek, valódi törlés, naplózás, és `https` önaláírt tanúsítvánnyal (alapból elutasítja, külön kérésre átengedi). |
 | `naplo_test.py` | A törlési napló: oszlopok, rotálás méretre és hétfőnként, tömörítés, régi fájlok eldobása, hibatűrés. |
 | `windows_test.py` | Windows 11 specifikus szabályok Linuxon szimulálva: hosszú útvonalak (`\\?\`, UNC), meghajtó-gyökér, kis-nagybetű, kuka-nevek, `%APPDATA%`, DPI-tudatosság, cp852 konzolkódlap, a napló mappájának megnyitása. Ahol lehet, a CPython saját `ntpath` modulja a mérce. |
-| `terheles_test.py` | Terhelés és mérés: 8000 bejegyzésű megosztás mindkét módban, memóriacsúcs, párhuzamos fájllista-lekérés, a lekérdezendő torrentek szűrése,
-a fájllisták memóriaigénye, a törlési ciklus költsége. A határok bőségesek, de a nagyságrendi elcsúszást elkapják. |
+| `terheles_test.py` | Terhelés és mérés: 8000 bejegyzésű megosztás mindkét módban, memóriacsúcs, párhuzamos fájllista-lekérés, a lekérdezendő torrentek szűrése, a fájllisták memóriaigénye, a törlési ciklus költsége. A határok bőségesek, de a nagyságrendi elcsúszást elkapják. |
 | `gui_test.py` | A valódi Tkinter ablak végigkattintgatása: kapcsolódás, vizsgálat, pipálgatás, törlés kukába és véglegesen, beállítások mentése és elrontott beállítás-fájl, háttérszálban keletkező hiba, megszakítás, a lista adagolt feltöltése. Fejnélküli gépen `xvfb-run` kell hozzá. |

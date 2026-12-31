@@ -82,6 +82,19 @@ for bat in batok:
     check(f"{bat.name}: minden beallitott valtozot hasznal is",
           sorted(beallitott - hivatkozott - {"py"}), [])
 
+# Az utemezett futtatasra szant parancsfajl: a Feladatutemezoben nincs, aki
+# lenyomjon egy billentyut, ott a "pause" orokre var.
+utemezett = (REPO / "qbt_takaritas.bat").read_text(encoding="ascii")
+utasitasok = [sor.strip().lower() for sor in utemezett.splitlines()
+              if sor.strip() and not sor.strip().lower().startswith("rem")]
+check("qbt_takaritas.bat: nincs kikapcsolhatatlan szunet",
+      [sor for sor in utasitasok if sor.startswith("pause")], [])
+check("qbt_takaritas.bat: az /utemezve kikapcsolja a szunetet",
+      'if /i "%~1"=="/utemezve" set "szunet=rem"' in utasitasok, True)
+check("qbt_takaritas.bat: a program kilepesi kodjat adja tovabb",
+      'set "kod=%errorlevel%"' in utasitasok
+      and "endlocal & exit /b %kod%" in utasitasok, True)
+
 attrib = REPO / ".gitattributes"
 check("van .gitattributes", attrib.is_file(), True)
 if attrib.is_file():

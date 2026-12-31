@@ -61,6 +61,10 @@ MAX_PROBAK: Final = 10
 # A „biztonsági határ" felső értéke. A 0 azt jelenti: nincs határ.
 MAX_HATAR: Final = 1_000_000
 
+# Ennyi perc után a törlés előtt szólunk, hogy a vizsgálat már nem friss: az
+# azóta felvett torrentek fájljai is a listában lehetnek.
+REGI_VIZSGALAT: Final = 10
+
 
 def dpi_tudatossag() -> None:
     """Windows 11 alatt a Tk alapbol nem DPI-tudatos: 125-150%-os nagyitasnal
@@ -203,6 +207,7 @@ class TakaritoApp:
         # elemeket (a kukában ez adja a könyvtár-szerkezetet), különben egy
         # időközbeni átállítás rossz helyre pakolná a fájlokat.
         self.vizsgalt_konyvtarak: list[Path] = []
+        self._vizsgalat_ideje = time.time()
         # A háttérszál ezt nézi: ha be van állítva, két elem között leáll.
         # Így a megszakítás sosem hagy félig törölt elemet maga után.
         self.megallj = threading.Event()
@@ -944,6 +949,7 @@ class TakaritoApp:
         self.pipaltak = set()
         self.sor_index = {}
         self.vizsgalt_konyvtarak = list(feladat.konyvtarak)
+        self._vizsgalat_ideje = time.time()
         self._munka_indul("Torrentek lekérése, majd a könyvtárak átnézése…")
         self._hatterben(lambda: self._vizsgalat_szal(feladat))
 
@@ -1084,6 +1090,11 @@ class TakaritoApp:
             kerdes = (f"{len(valasztott)} elem VÉGLEGES törlése, összesen "
                       f"{engine.human(meret)}.\n\n"
                       "Ez nem vonható vissza. Biztos?")
+        perc = (time.time() - self._vizsgalat_ideje) / 60
+        if perc >= REGI_VIZSGALAT:
+            kerdes = (f"Ez a lista {perc:.0f} perce készült. Ha azóta új "
+                      "torrentet vettél fel, annak a fájljai is szerepelhetnek "
+                      "benne – ilyenkor előbb vizsgálj újra.\n\n" + kerdes)
         if not messagebox.askyesno(CIM, kerdes, icon="warning", default="no"):
             return
         # A vizsgálatkor érvényes könyvtárlistához mérünk, nem a mostanihoz.
@@ -1211,6 +1222,7 @@ class TakaritoApp:
                        felszabadult: int, megszakadt: bool = False) -> None:
         # A megmaradt sorok kipipálatlanok lesznek: amit a felhasználó most
         # szándékosan kihagyott, azt egy újabb kattintás ne törölje.
+        self._torlo = None
         maradek = [c for i, c in enumerate(self.elemek) if i not in kesz]
 
         def keszen() -> None:
@@ -1236,8 +1248,14 @@ class TakaritoApp:
 
     def _uzenet_hiba(self, szoveg: str) -> None:
         qbt_naplo.jegyzet("hiba: %s", szoveg)
+        # Ha a hiba törlés közben jött, addig már eltűnhettek elemek: ilyenkor
+        # nem állíthatjuk, hogy semmi nem történt.
+        torles_kozben = self._torlo is not None
+        self._torlo = None
         self._munka_vege()
-        self.allapot("Hiba – semmit nem töröltem.")
+        self.allapot("Hiba törlés közben – a törlési napló mutatja, mi "
+                     "készült el." if torles_kozben
+                     else "Hiba – semmit nem töröltem.")
         messagebox.showerror(CIM, szoveg)
 
 

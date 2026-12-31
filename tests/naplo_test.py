@@ -226,6 +226,40 @@ check_true("es nem no korlatlanul",
            esemeny_ut.stat().st_size <= 400, esemeny_ut.stat().st_size)
 
 check("lezaras utan a jegyzet megint csendes", qbt_naplo.jegyzet("semmi"), None)
+
+# ------------------------------------------- hibas kodolasu fajlnev
+#
+# Linuxon barmilyen bajtsor lehet fajlnev (pl. egy regi, latin-2 kodolasu
+# csomagbol). A Python ezt "helyettesito" betukkel adja vissza, amik UTF-8-ban
+# nem irhatok ki: korabban eppen az ilyen elem torlese maradt ki a naplobol.
+rossz_nev = os.fsdecode(b"\xe1rv\xedz.mkv")
+rossz_ut = tmp / "rossznev" / "torlesek.log"
+naplo = qbt_naplo.nyitas(rossz_ut)
+sys.stderr = io.StringIO()
+try:
+    naplo.rogzit(q.Candidate(Path("/mnt/downloads") / rossz_nev, False, 7), True)
+    kiirt = sys.stderr.getvalue()
+finally:
+    sys.stderr = regi_err
+    naplo.close()
+check("hibas kodolasu nevnel sincs panasz", kiirt, "")
+bejegyzes = mezok(rossz_ut.read_text(encoding="utf-8").splitlines()[-1])
+check("a hibas kodolasu nev is bekerul a naploba", bejegyzes[1:4],
+      ["torolve", "fajl", "7"])
+check_true("a nev felismerheto marad", bejegyzes[5].endswith("z.mkv")
+           and "udce1" in bejegyzes[5], bejegyzes)
+esemeny_ut = tmp / "rossznev" / "esemenyek.log"
+qbt_naplo.esemenyek_indul(esemeny_ut)
+sys.stderr = io.StringIO()
+try:
+    qbt_naplo.jegyzet("hiba: %s", rossz_nev)
+    kiirt = sys.stderr.getvalue()
+finally:
+    sys.stderr = regi_err
+    qbt_naplo.esemenyek_lezar()
+check("az esemenynaploban sincs panasz", kiirt, "")
+check_true("es ott is megvan a sor",
+           "udce1" in esemeny_ut.read_text(encoding="utf-8"))
 check("nem irhato helyen sem szall el",
       qbt_naplo.esemenyek_indul(akadaly / "esemenyek.log"), None)
 

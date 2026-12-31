@@ -666,7 +666,60 @@ check_true("es lathato a hibauzenet is",
            parbeszed.hibak and "szandekos proba-hiba" in parbeszed.hibak[0],
            parbeszed.hibak)
 check("a probagomb ujra hasznalhato", str(app.b_proba["state"]), "normal")
+check_true("vizsgalat kozben a 'semmit nem toroltem' igaz",
+           "semmit nem töröltem" in app.v_allapot.get(), app.v_allapot.get())
 qbt_gui.engine.plan_all = regi_plan
+
+# Ugyanez torles kozben: addigra mar eltunhettek elemek, tehat a felulet nem
+# allithatja, hogy semmit nem torolt.
+regi_torles = qbt_gui.engine.remove_entry
+masodik = []
+
+
+def masodiknal_robban(elem, gazda, kuka=None):
+    masodik.append(elem)
+    if len(masodik) > 1:
+        raise ValueError("szandekos torlesi hiba")
+    return regi_torles(elem, gazda, kuka)
+
+
+for nev in ("robban1.mkv", "robban2.mkv"):
+    (share / nev).write_bytes(b"r")
+app.vizsgalt_konyvtarak = [share]
+app._elemek_kiirasa([qbt_gui.engine.Candidate(share / nev, False, 1)
+                     for nev in ("robban1.mkv", "robban2.mkv")])
+qbt_gui.engine.remove_entry = masodiknal_robban
+parbeszed.hibak = []
+parbeszed.igen = True
+app.v_kuka_be.set(False)
+app.v_max_torles.set("0")
+app.torles()
+check_true("torles kozbeni hiba utan is visszakapjuk a vezerlest",
+           varakozas(lambda: not app.dolgozik and parbeszed.hibak),
+           app.v_allapot.get())
+check("az elso elem addigra mar eltunt", (share / "robban1.mkv").exists(),
+      False)
+check_true("ezert nem allitja, hogy semmit nem torolt",
+           "Hiba törlés közben" in app.v_allapot.get(), app.v_allapot.get())
+check("a torlo szalat elengedi", app._torlo, None)
+qbt_gui.engine.remove_entry = regi_torles
+(share / "robban2.mkv").unlink()
+
+# --- regi vizsgalat: a torles elott figyelmeztet -------------------------------
+#
+# Az ablak orakig nyitva maradhat. Az azota (ujra) felvett torrentek fajljai
+# a regi listaban meg feleslegesnek latszanak.
+app._elemek_kiirasa([qbt_gui.engine.Candidate(share / "nincs.mkv", False, 1)])
+parbeszed.igen = False
+app._vizsgalat_ideje = time.time()
+app.torles()
+check_true("friss vizsgalatnal nincs kulon figyelmeztetes",
+           "perce készült" not in parbeszed.kerdes, parbeszed.kerdes)
+app._vizsgalat_ideje = time.time() - 3 * 3600
+app.torles()
+check_true("regi vizsgalatnal van", "180 perce készült" in parbeszed.kerdes,
+           parbeszed.kerdes)
+app._elemek_kiirasa([])
 
 # --- kilepes munka kozben ----------------------------------------------------
 
